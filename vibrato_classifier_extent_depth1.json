@@ -1,0 +1,37 @@
+{
+  "description": "Vibrato/non-vibrato decision tree trained on perceptual ratings of the Wooding/Nix vibrato database (majority vote of: pro/semi-pro, voice instructor, choral director, speech path; weighted by the number of their ratings).",
+  "raters": [
+    "PRO/SEMI-PRO",
+    "VOICE INSTRUCTOR",
+    "CHORAL DIRECTOR",
+    "SPEECH PATH"
+  ],
+  "features": {
+    "extent_cents": "vibrato extent, mean-to-peak (cents) = database peak-to-peak / 2"
+  },
+  "max_depth": 1,
+  "n_stimuli": 40,
+  "cv": {
+    "folds": 5,
+    "seed": 42,
+    "accuracy_mean": 0.825,
+    "accuracy_sd": 0.127
+  },
+  "sklearn_version": "1.9.1",
+  "created": "2026-11-26",
+  "tree": {
+    "leaf": false,
+    "feature": "extent_cents",
+    "threshold": 13.0,
+    "if_less_or_equal": {
+      "leaf": true,
+      "label": 0,
+      "decision": "non-vibrato"
+    },
+    "if_greater": {
+      "leaf": true,
+      "label": 1,
+      "decision": "vibrato"
+    }
+  }
+}

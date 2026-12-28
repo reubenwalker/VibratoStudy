@@ -1,0 +1,5 @@
+bin,lo,hi,bias,sd,extent_cents,n,gross_errors,source_cents,madde_row,rate_col,min_extent
+< 20,-Inf,20,0.08043415360156161,0.38421140709098645,15.0,16,1,15.0,"15 cents (n = 16, 1 gross)",vibRate_f0_first,13
+20-25,20,25,0.06177855639268781,0.1114201846914507,20.0,14,0,20.0,"20 cents (n = 14, 0 gross)",vibRate_f0_first,13
+25-40,25,40,0.02701251241930558,0.0813648139125012,25.0,16,0,25.0,"25 cents (n = 16, 0 gross)",vibRate_f0_first,13
+>= 40,40,Inf,0.02701251241930558,0.0813648139125012,40.0,2,0,25.0,"25 cents (n = 16, 0 gross); own level 40 cents: n = 2",vibRate_f0_first,13

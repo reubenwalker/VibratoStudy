@@ -1,0 +1,1855 @@
+---
+title: "VibratoStudy"
+author: "Reuben Walker"
+date: "2026-05-10"
+output: pdf_document
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+```{r packages, message = FALSE}
+library(dplyr)
+library(lme4)
+library(lmerTest)   # p-values
+library(arrow)      # for parquet
+library(tidyr)
+library(ggplot2)
+library(purrr)
+library(tibble)
+library(broom)
+library(parameters)
+library(stringr)
+library(emmeans)
+library(sjPlot)
+library(patchwork)
+library(mgcv)
+library(kableExtra)
+library(knitr)
+library(ggeffects)
+```
+
+```{r run-settings}
+# Vibrato rate: autocorrelation (first significant peak), vib_rate_fm_median from 03.
+# Which windows the recording-level measures are taken from: "vibrato" (main analysis,
+# df_final_vib.csv) or "all" (df_final.csv). Knit the all-windows version with
+#   rmarkdown::render("Vibrato_Final.rmd", params = list(windows = "all"),
+#                     output_file = "Vibrato_Final_all_windows.pdf")
+WINDOWS <- "vibrato"# OR "all"
+#out_dir <- if (WINDOWS == "all") "results_all_windows" else "."
+out_dir <- if (WINDOWS == "all") "results_all_windows_H5" else "results_H5"
+dir.create(out_dir, showWarnings = FALSE)
+ggsave <- function(filename, ...) ggplot2::ggsave(file.path(out_dir, filename), ...)
+write.csv <- function(x, file, ...) utils::write.csv(x, file.path(out_dir, file), ...)
+
+cat("Windows used in this run:", WINDOWS, "\n")
+```
+Plot fontsize
+```{r}
+theme_set(
+  theme_gray(base_size = 14) +
+    theme(
+      plot.title = element_text(size = 16),
+      axis.title = element_text(size = 14),
+      axis.text = element_text(size = 12)
+    )
+)
+```
+Load Data
+```{r}
+# outputs of 03_features_comp.py (set the folder of the run you analyse)
+RUN_DIR <- "run_first_3_h5"
+
+df <- read.csv(file.path(RUN_DIR, "df_final.csv")) %>%
+  filter(!is.na(vib_rate_fm_median))
+df_vib <- read.csv(file.path(RUN_DIR, "df_final_vib.csv")) %>%
+  filter(!is.na(vib_rate_fm_median))
+```
+
+
+Filter Data (n recordings > 1, Years Studied <= 4)
+```{r}
+# yearDiff first, then n() > 1
+df <- df %>%
+  group_by(vpnummer) %>%
+  filter(yearDiff <= 4) %>%
+  filter(n() > 1) %>%
+  ungroup()
+
+df_vib <- df_vib %>%
+  group_by(vpnummer) %>%
+  filter(yearDiff <= 4) %>%
+  filter(n() > 1) %>%
+  ungroup()
+
+recode_voice_group <- function(df) {
+  df %>%
+    mutate(
+      Voice_Group = case_when(
+        Voice_Group %in% c("Sop/Mezzo/Alto") ~ "Treble",
+        Voice_Group %in% c("Ten/Bari/Bass") ~ "Non-Treble",
+        TRUE ~ NA_character_
+      ),
+      Voice_Group = factor(Voice_Group, levels = c("Treble", "Non-Treble"))
+    )}
+df <- recode_voice_group(df)
+df_vib <- recode_voice_group(df_vib)
+
+# Microphone era. Amplitude measures (VAE_RMS, VAE_Hilbert, VAEPCs) exist only for
+# 2008-2018 and >=2019 (setup before 2008 unknown); reference = 2008-2018.
+set_mic_era <- function(df) {
+  df %>% mutate(mic_era = factor(mic_era, levels = c("<2008", "2008-2018", ">=2019")))
+}
+df <- set_mic_era(df)
+df_vib <- set_mic_era(df_vib)
+table(mic_era = df$mic_era, has_amplitude = !is.na(df$VAE_Hilbert_1), useNA = "ifany")
+
+df$RegPC1 <- df$RegPC1*-1 #Flip PC1 or it correlates positively with entropy
+df_vib$RegPC1 <- df_vib$RegPC1*-1 #Flip PC1
+
+# df = the data set analyzed in this run; df_all and df_vib stay available
+df_all <- df
+df <- if (WINDOWS == "vibrato") df_vib else df_all
+cat("analyzed data set:", if (WINDOWS == "vibrato") "vibrato windows only" else "all windows",
+    "-", nrow(df), "recordings,", n_distinct(df$vpnummer), "singers\n")
+
+```
+
+Reviewer 3 Detailed #3 flow summary: repeated observations, periods, voice groups, exclusions, vibrato threshold)
+```{r sample-description}
+# segmented recordings: finalVibrato20261019.parquet, or pitch_contours_middle50.parquet from 02
+EXTRACTED_PARQUET <- "pitch_contours_middle50_rms20261201.parquet"
+win_summ <- read.csv(file.path(RUN_DIR, "vibrato_window_summary.csv")) %>%
+  mutate(in_df_final_vib = as.logical(as.character(in_df_final_vib)))
+raw_all <- read.csv(file.path(RUN_DIR, "df_final.csv"))
+raw_vib <- read.csv(file.path(RUN_DIR, "df_final_vib.csv"))
+has_rate <- function(d) filter(d, !is.na(vib_rate_fm_median))
+extracted <- if (file.exists(EXTRACTED_PARQUET)) {
+  ex <- arrow::read_parquet(EXTRACTED_PARQUET, col_select = tidyselect::any_of(c("vpnummer", "id")))
+  if (!"vpnummer" %in% names(ex)) ex <- rename(ex, vpnummer = id)
+  ex
+} else NULL
+if (file.exists("segmentation_failures.csv"))
+  cat("recordings that could not be segmented:", nrow(read.csv("segmentation_failures.csv")), "\n")
+
+# ---- 1. sample flow and exclusions ----
+# Starts with the singers who recorded a series of exercises (recordings on >= 2 dates; selected
+# in 03). Then: valid rate -> at least one vibrato window (vibrato-only run) -> <= 4 years and
+# >= 2 recordings per singer. Each step's exclusions are relative to the step before.
+steps <- c(
+  list("Singers who recorded a series of exercises (>= 2 recording dates)" = win_summ,
+       "Valid vibrato rate"                                               = has_rate(raw_all)),
+  if (WINDOWS == "vibrato") list(">= 1 vibrato window" = has_rate(raw_vib)),
+  list("analyzed: <= 4 years, >= 2 recordings per singer" = df,
+       "analyzed, with amplitude measures (2008 onward)"  = filter(df, !is.na(VAEPC1))))
+ref <- c(NA, seq_len(length(steps) - 1))
+flow <- tibble(step       = names(steps),
+               recordings = sapply(steps, nrow),
+               singers    = sapply(steps, function(d) n_distinct(d$vpnummer))) %>%
+  mutate(recordings_excluded = recordings[ref] - recordings,
+         singers_excluded    = singers[ref] - singers)
+kable(flow, caption = "Sample flow")
+
+# ---- 2. repeated observations and follow-up ----
+describe_sample <- function(d) {
+  per_singer <- count(d, vpnummer)
+  span <- d %>% group_by(vpnummer) %>% summarize(span = max(yearDiff) - min(yearDiff))
+  tibble(
+    recordings = nrow(d),
+    singers    = n_distinct(d$vpnummer),
+    recordings_per_singer = sprintf("%.0f (%.0f-%.0f), range %d-%d",
+                                    median(per_singer$n), quantile(per_singer$n, .25),
+                                    quantile(per_singer$n, .75), min(per_singer$n), max(per_singer$n)),
+    follow_up_years = sprintf("%.2f (%.2f-%.2f)", median(span$span),
+                              quantile(span$span, .25), quantile(span$span, .75))
+  )
+}
+sample_tbl <- bind_rows(All = describe_sample(df_all), `Vibrato only` = describe_sample(df_vib), .id = "analysis")
+kable(sample_tbl, caption = "analyzed sample, median (IQR)")
+
+rec_per_singer <- bind_rows(All = count(df_all, vpnummer), `Vibrato only` = count(df_vib, vpnummer), .id = "analysis") %>%
+  mutate(recordings = ifelse(n >= 5, "5+", as.character(n))) %>%
+  count(analysis, recordings, name = "singers") %>%
+  pivot_wider(names_from = analysis, values_from = singers, values_fill = 0)
+kable(rec_per_singer, caption = "Singers by number of recordings")
+
+# ---- 3. study period and microphone era ----
+by_period <- df %>%
+  mutate(period = cut(yearDiff, c(-Inf, 1, 2, 3, Inf), right = FALSE,
+                      labels = c("Year 1 (<1)", "Year 2 (1-2)", "Year 3 (2-3)", "Year 4 (3-4)"))) %>%
+  group_by(period) %>%
+  summarize(recordings = n(), singers = n_distinct(vpnummer), .groups = "drop")
+kable(by_period, caption = "Recordings by study period (Years Studied)")
+if ("Year" %in% names(df)) kable(count(df, Year, name = "recordings"), caption = "Recordings by year")
+kable(count(df, mic_era, name = "recordings"), caption = "Recordings by microphone era")
+
+# ---- 4. voice group ----
+voice_tbl <- df %>% count(Voice_Group, name = "recordings") %>%
+  left_join(df %>% arrange(vpnummer, yearDiff) %>% group_by(vpnummer) %>% slice(1) %>% ungroup() %>%
+              count(Voice_Group, name = "singers_at_baseline"), by = "Voice_Group")
+kable(voice_tbl, caption = "Voice group (from mean F0, per recording)")
+# sum(tapply(df$Voice_Group, df$vpnummer, function(x) n_distinct(x) > 1))   # singers whose group changes
+
+# ---- 5. vibrato threshold (recordings with a valid rate, before the vibrato selection
+#         and the >= 2 recordings filter, as in the sample flow) ----
+det <- win_summ %>%
+  filter(rec_id %in% has_rate(raw_all)$rec_id) %>%
+  select(-Voice_Group) %>%
+  left_join(recode_voice_group(raw_all) %>% transmute(rec_id, Voice_Group = as.character(Voice_Group)),
+            by = "rec_id")
+det_summary <- function(d) d %>% summarize(
+  recordings      = n(),
+  windows         = sum(n_windows),
+  pct_no_rate     = 100 * (1 - sum(n_valid) / sum(n_windows)),
+  pct_non_vibrato = 100 * (1 - sum(n_vibrato) / sum(n_valid)),
+  recordings_without_vibrato     = sum(!in_df_final_vib),
+  pct_recordings_without_vibrato = 100 * mean(!in_df_final_vib),
+  .groups = "drop")
+det_tbl <- bind_rows(det_summary(det) %>% mutate(Voice_Group = "All"),
+                     det %>% group_by(Voice_Group) %>% det_summary()) %>%
+  relocate(Voice_Group)
+kable(det_tbl, digits = 1, caption = "Windows and recordings rejected by the vibrato threshold")
+
+#write.csv(flow, "Table_S_sample_flow.csv", row.names = FALSE)
+#write.csv(sample_tbl, "Table_S_sample.csv", row.names = FALSE)
+#write.csv(rec_per_singer, "Table_S_recordings_per_singer.csv", row.names = FALSE)
+#write.csv(by_period, "Table_S_study_period.csv", row.names = FALSE)
+#write.csv(voice_tbl, "Table_S_voice_group.csv", row.names = FALSE)
+#write.csv(det_tbl, "Table_S_threshold.csv", row.names = FALSE)
+```
+
+LaTeX tables: 
+Participants tables (Reviewer 2, #3): Table 1 voice group (with sex) and voice type; 
+Table 2 sample flow and vibrato threshold
+```{r participants-data}
+# sex per singer (nullDB.csv: vpnummer, geschlecht = "männl." / "weibl.")
+sex <- read.csv("nullDB.csv") %>%
+  transmute(vpnummer = as.character(vpnummer),
+            sex = case_when(startsWith(tolower(geschlecht), "w") ~ "F",
+                            startsWith(tolower(geschlecht), "m") ~ "M")) %>%
+  filter(!is.na(sex)) %>%
+  distinct(vpnummer, .keep_all = TRUE)
+
+# voice type = target note nearest to the recording's mean F0 (within 1 semitone)
+TARGETS <- c("Soprano (E5)" = 659.26, "Mezzo/Alto (D5)" = 587.33,
+             "Tenor (E4)" = 329.63, "Baritone/Bass (D4)" = 293.66)
+voice_type <- function(f0) {
+  st <- outer(f0, TARGETS, function(f, t) 12 * log2(f / t))   # semitones from each target
+  k  <- apply(abs(st), 1, which.min)
+  ifelse(abs(st[cbind(seq_along(f0), k)]) <= 1, names(TARGETS)[k], "Off target")
+}
+
+recordings <- df %>%
+  mutate(vpnummer = as.character(vpnummer), Voice_Type = voice_type(meanF0)) %>%
+  left_join(sex, by = "vpnummer")
+
+# one row per singer: voice group and voice type at the first analyzed recording
+singers <- recordings %>%
+  arrange(vpnummer, yearDiff) %>%
+  group_by(vpnummer) %>%
+  summarize(Voice_Group = first(Voice_Group), Voice_Type = first(Voice_Type),
+            sex = first(sex), n_recordings = n(), span = max(yearDiff) - min(yearDiff))
+
+
+
+n_rec  <- nrow(recordings)
+n_sing <- nrow(singers)
+```
+
+```{r table-1}
+# Table 1: singers by voice group (with F/M) and voice type
+fm <- function(s) sprintf("%d (%d F, %d M)", length(s), sum(s == "F", na.rm = TRUE),
+                          sum(s == "M", na.rm = TRUE))
+table1 <- bind_rows(
+  singers %>%
+    mutate(Voice_Group = factor(Voice_Group, levels = c("Treble", "Non-Treble"))) %>%
+    group_by(Characteristic = Voice_Group) %>%
+    summarize(Singers = fm(sex)) %>%
+    mutate(Characteristic = as.character(Characteristic), Section = "Voice group"),
+  singers %>%
+    mutate(Voice_Type = factor(Voice_Type, levels = c(names(TARGETS), "Off target"))) %>%
+    count(Characteristic = Voice_Type, name = "n") %>%
+    transmute(Characteristic = as.character(Characteristic), Singers = as.character(n),
+              Section = "Voice type (target note)")
+) %>% select(Section, Characteristic, Singers)
+
+kbl(select(table1, -Section), col.names = c("", "Singers"),
+    caption = sprintf("Singers by voice group and voice type, at their first analyzed recording (%d singers).", n_sing)) %>%
+  pack_rows(index = table(factor(table1$Section, levels = unique(table1$Section)))) %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r table-2}
+# Table 2: sample flow, study period, repeated observations, vibrato threshold.
+# Rows with an empty Singers value hold a single value.
+row_ <- function(section, label, recordings, singers = "")
+  tibble(Section = section, Characteristic = label,
+         Recordings = as.character(recordings), Singers = as.character(singers))
+mqr <- function(x, d) sprintf(paste0("%.", d, "f (%.", d, "f-%.", d, "f)"),
+                              median(x), quantile(x, .25), quantile(x, .75))
+pct <- function(n, total) sprintf("%d (%.1f %%)", n, 100 * n / total)
+thr <- det_summary(det)
+
+table2 <- bind_rows(
+  # 1. sample inclusions
+  flow %>% transmute(Section = "Sample inclusions", Characteristic = step,
+                     Recordings = as.character(recordings), Singers = as.character(singers)),
+  # 2. study period
+  recordings %>%
+    mutate(Characteristic = cut(yearDiff, c(-Inf, 1, 2, 3, Inf), right = FALSE,
+                                labels = c("Year 1 (< 1)", "Year 2 (1-2)", "Year 3 (2-3)", "Year 4 (3-4)"))) %>%
+    group_by(Characteristic) %>%
+    summarize(Recordings = as.character(n()), Singers = as.character(n_distinct(vpnummer))) %>%
+    mutate(Section = "Study period", Characteristic = as.character(Characteristic)),
+  # 3. repeated observations
+  row_("Repeated observations", "Recordings per singer, median (IQR)", mqr(singers$n_recordings, 0)),
+  row_("Repeated observations", "Span per singer (years), median (IQR)", mqr(singers$span, 2)),
+  singers %>% count(n_recordings) %>%
+    transmute(Section = "Repeated observations",
+              Characteristic = paste("Singers with", n_recordings, "recordings"),
+              Recordings = pct(n, n_sing), Singers = ""),
+  # 4. vibrato threshold
+  row_("Vibrato threshold", "Analysis windows (1 s, 10 ms hop)", format(thr$windows, big.mark = ",")),
+  row_("Vibrato threshold", "Windows without a valid rate estimate", sprintf("%.1f %%", thr$pct_no_rate)),
+  row_("Vibrato threshold", "Valid windows classified as non-vibrato", sprintf("%.1f %%", thr$pct_non_vibrato)),
+  row_("Vibrato threshold", "Recordings without any vibrato window (excluded)",
+       pct(thr$recordings_without_vibrato, thr$recordings))
+) %>% select(Section, Characteristic, Recordings, Singers)
+
+kbl(select(table2, -Section), col.names = c("", "Recordings", "Singers"),
+    caption = sprintf("Sample flow, study period, repeated observations and vibrato threshold (%d recordings, %d singers).",
+                      n_rec, n_sing)) %>%
+  pack_rows(index = table(factor(table2$Section, levels = unique(table2$Section)))) %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r participants-latex}
+# LaTeX fragments for the manuscript (tabular only; caption and label stay in the
+# manuscript), single-spaced, plus CSV copies of both tables.
+tex <- function(x) {                                  # escape text for LaTeX
+  x <- gsub("([%&#_])", "\\\\\\1", x)
+  x <- gsub(">=", "$\\\\geq$", x); x <- gsub("<=", "$\\\\leq$", x)
+  gsub("(?<![$\\\\])([<>])", "$\\1$", x, perl = TRUE)
+}
+tex_rows <- function(tbl, value_cols) {               # bold section headings, indented rows
+  unlist(lapply(unique(tbl$Section), function(sec) {
+    d <- tbl[tbl$Section == sec, ]
+    vals <- apply(as.matrix(d[, value_cols]), 1, function(v) paste(tex(v), collapse = " & "))
+    c("\\addlinespace[0.3em]",
+      sprintf("\\multicolumn{%d}{l}{\\textbf{%s}}\\\\", length(value_cols) + 1, tex(sec)),
+      sprintf("\\hspace{1em}%s & %s\\\\", tex(d$Characteristic), vals))
+  }))
+}
+write_tex <- function(lines, file) writeLines(c(
+  "\\begingroup", "\\linespread{1}\\selectfont", "\\renewcommand{\\arraystretch}{1}",
+  lines, "\\endgroup"), file.path(out_dir, file))
+
+write_tex(c("\\begin{tabular}[t]{lr}", "\\toprule", " & Singers\\\\", "\\midrule",
+            tex_rows(table1, "Singers"), "\\bottomrule", "\\end{tabular}"),
+          "table1_participants.tex")
+write_tex(c("\\begin{tabular}[t]{lrr}", "\\toprule", " & Recordings & Singers\\\\", "\\midrule",
+            tex_rows(table2, c("Recordings", "Singers")), "\\bottomrule", "\\end{tabular}"),
+          "table2_flow.tex")
+#write.csv(table1, "Table_1_participants.csv", row.names = FALSE)
+#write.csv(table2, "Table_2_flow.csv", row.names = FALSE)
+```
+
+
+
+Vibrato-only analysis: which recordings drop out, by study year (selection check)
+```{r vibrato-dropout}
+excl <- win_summ %>%
+  select(rec_id, n_windows, n_valid, n_vibrato, vibrato_fraction, in_df_final_vib) %>%
+  inner_join(df_all %>% select(rec_id, vpnummer, yearDiff, Voice_Group, mic_era), by = "rec_id") %>%
+  mutate(excluded = !in_df_final_vib,
+         period = cut(yearDiff, c(-Inf, 1, 2, 3, Inf), right = FALSE,
+                      labels = c("Year 1 (<1)", "Year 2 (1-2)", "Year 3 (2-3)", "Year 4 (3-4)")))
+
+dropout_tbl <- excl %>%
+  group_by(period) %>%
+  summarize(recordings = n(), singers = n_distinct(vpnummer),
+            without_vibrato = sum(excluded), pct_excluded = 100 * mean(excluded), .groups = "drop")
+kable(dropout_tbl, digits = 1, caption = "Recordings without any vibrato window (left out of the vibrato-only analysis)")
+
+```
+Need to compare VFE effects in both vibrato-only and all runs
+
+
+Vibrato presence over time (descriptive): share of vibrato windows per recording
+```{r vibrato-presence}
+# One value per recording: % of its 1 s windows classified as vibrato (n_vibrato / n_windows,
+# as in 03). All analyzed recordings (before the vibrato-only selection); descriptive only.
+presence <- excl %>%
+  mutate(vibrato_pct = 100 * n_vibrato / n_windows)
+
+# summary by study period
+presence %>%
+  group_by(period) %>%
+  summarize(recordings = n(),
+            median_pct = median(vibrato_pct),
+            q1 = quantile(vibrato_pct, .25), q3 = quantile(vibrato_pct, .75),
+            pct_all_vibrato = 100 * mean(vibrato_pct == 100),
+            pct_no_vibrato  = 100 * mean(vibrato_pct == 0), .groups = "drop") %>%
+  kable(digits = 1, caption = "Share of vibrato windows per recording, by study period")
+
+presence <- presence %>%
+  mutate(Voice_Group = factor(Voice_Group, levels = c("Treble", "Non-Treble")))   # same order as the models (ref. Treble)
+vg_cols <- setNames(palette.colors(palette = "Okabe-Ito")[1:2], c("Treble", "Non-Treble"))
+
+fig_presence <- ggplot(presence, aes(x = period, y = vibrato_pct, fill = Voice_Group, color = Voice_Group)) +
+  geom_violin(alpha = 0.35, color = NA, scale = "width", trim = TRUE,
+              position = position_dodge(0.8), width = 0.75) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15, jitter.height = 1, dodge.width = 0.8),
+             alpha = 0.4, size = 1) +
+  stat_summary(fun = median, geom = "point", shape = 23, size = 3, color = "white",
+               position = position_dodge(0.8)) +
+  scale_fill_manual(values = vg_cols) +
+  scale_color_manual(values = vg_cols) +
+  scale_y_continuous(limits = c(-2, 102), breaks = seq(0, 100, 25)) +
+  theme_gray(base_size = 15) +
+  labs(x = "Study period (years since first recording)",
+       y = "Vibrato windows per recording (%)",
+       fill = "Voice Group", color = "Voice Group",
+       title = "Vibrato Percentage by Study Period")
+fig_presence
+ggsave("VibratoPresence_violin.pdf", width = 9.25, height = 5.71)
+#ggsave("VibratoPresence.pdf", width = 9.25, height = 5.71)
+```
+Check distribution of amplitude measures H1 ... Hmax
+```{r}
+# harmonics in the 03 output: H1 up to the band limit of the largest vibrato extent
+# (03 drops the harmonics above it; see harmonic_limit.txt in RUN_DIR)
+HARM        <- sort(as.integer(sub("VAE_Hilbert_", "", grep("^VAE_Hilbert_[0-9]+$", names(df), value = TRUE))))
+harm_vars   <- paste0("VAE_Hilbert_", HARM)
+harm_labels <- paste0("H", HARM)
+if (file.exists(file.path(RUN_DIR, "harmonic_limit.txt")))
+  cat(readLines(file.path(RUN_DIR, "harmonic_limit.txt")), sep = "\n")
+
+for (i in seq_along(harm_vars)) {
+  d <- df %>%
+    filter(!is.na(.data[[harm_vars[i]]]), .data[[harm_vars[i]]] > 0) %>%
+    mutate(raw = .data[[harm_vars[i]]], logged = log(raw))
+
+  # Histogram + density, raw and log scale
+  print(
+    d %>%
+      select(raw, logged) %>%
+      pivot_longer(everything(), names_to = "Scale", values_to = "Value") %>%
+      mutate(Scale = factor(Scale, levels = c("raw", "logged"), labels = c("Raw", "Log"))) %>%
+      ggplot(aes(x = Value)) +
+      geom_histogram(aes(y = ..density..), bins = 30, alpha = 0.6) +
+      geom_density(color = "blue") +
+      facet_wrap(~Scale, scales = "free") +
+      ggtitle(paste0("Distribution of Vibrato Extent AM (", harm_labels[i], ")"))
+  )
+
+  # QQ plot (log scale, as modelled)
+  print(
+    ggplot(d, aes(sample = logged)) +
+      stat_qq() +
+      stat_qq_line(color = "red") +
+      ggtitle(paste0("QQ Plot of log Vibrato Extent AM (", harm_labels[i], ")"))
+  )
+}
+```
+Is the bimodality in the H1, H3, and H4 log transforms voice group or microphone era?
+```{r}
+df %>%
+  filter(!is.na(VAE_Hilbert_1), VAE_Hilbert_1 > 0) %>%
+  ggplot(aes(x = log(VAE_Hilbert_1), fill = Voice_Group)) +
+  geom_density(alpha = 0.4) +
+  facet_wrap(~ mic_era) +
+  scale_fill_manual(values = setNames(palette.colors(palette = "Okabe-Ito")[1:2], c("Non-Treble", "Treble"))) +
+  ggtitle("log H1 by voice group and microphone era")
+
+df %>%
+  filter(!is.na(VAE_Hilbert_3), VAE_Hilbert_3 > 0) %>%
+  ggplot(aes(x = log(VAE_Hilbert_3), fill = Voice_Group)) +
+  geom_density(alpha = 0.4) +
+  facet_wrap(~ mic_era) +
+  scale_fill_manual(values = setNames(palette.colors(palette = "Okabe-Ito")[1:2], c("Non-Treble", "Treble"))) +
+  ggtitle("log H3 by voice group and microphone era")
+
+df %>%
+  filter(!is.na(VAE_Hilbert_4), VAE_Hilbert_4 > 0) %>%
+  ggplot(aes(x = log(VAE_Hilbert_4), fill = Voice_Group)) +
+  geom_density(alpha = 0.4) +
+  facet_wrap(~ mic_era) +
+  scale_fill_manual(values = setNames(palette.colors(palette = "Okabe-Ito")[1:2], c("Non-Treble", "Treble"))) +
+  ggtitle("log H4 by voice group and microphone era")
+```
+Looks like voice group.
+
+
+Normality check original measures Vibrato Amplitude Extent PC1
+```{r}
+
+# Histogram + density
+ggplot(df, aes(x = VAEPC1)) +
+  geom_histogram(aes(y = ..density..), bins = 30, alpha = 0.6) +
+  geom_density(color = "blue") +
+  ggtitle("Distribution of Vibrato Extent AM (PC1)")
+
+# QQ plot
+ggplot(df, aes(sample = VAEPC1)) +
+  stat_qq() +
+  stat_qq_line(color = "red") +
+  ggtitle("QQ Plot of Vibrato Extent AM (PC1)")
+
+df %>%
+  filter(!is.na(VAEPC1)) %>%
+  ggplot(aes(x = VAEPC1, fill = Voice_Group)) +
+  geom_density(alpha = 0.4) +
+  facet_wrap(~ mic_era) +
+  scale_fill_manual(values = setNames(palette.colors(palette = "Okabe-Ito")[1:2], c("Non-Treble", "Treble"))) +
+  ggtitle("log PC1 by voice group and microphone era")
+```
+Normality check original measures Vibrato Amplitude Extent PC2
+```{r}
+
+# Histogram + density
+ggplot(df, aes(x = VAEPC2)) +
+  geom_histogram(aes(y = ..density..), bins = 30, alpha = 0.6) +
+  geom_density(color = "blue") +
+  ggtitle("Distribution of Vibrato Extent AM (PC2)")
+
+# QQ plot
+ggplot(df, aes(sample = VAEPC2)) +
+  stat_qq() +
+  stat_qq_line(color = "red") +
+  ggtitle("QQ Plot of Vibrato Extent AM (PC2)")
+```
+
+Log Transform Vibrato Extent AM (Harmonic Number) PC2
+```{r}
+df <- df %>%
+  mutate(VAEPC2_log = log(VAEPC2 - min(VAEPC2, na.rm = TRUE) + 1))
+
+
+
+df_long <- df %>%
+  select(VAEPC2, VAEPC2_log) %>%
+  pivot_longer(cols = everything(), names_to = "Variable", values_to = "Value")
+
+ggplot(df_long, aes(x = Value)) +
+  geom_histogram(bins = 30) +
+  facet_wrap(~Variable, scales = "free") +
+  ggtitle("Raw vs Log-Transformed Vibrato Extent AM (Harm Number) PC2")
+
+#Vibrato-only subset:
+df_vib <- df_vib %>%
+  mutate(VAEPC2_log = log(VAEPC2 - min(VAEPC2, na.rm = TRUE) + 1))
+
+
+```
+Model simplification, the same rule for every model
+```{r model-selection-helpers}
+# Every final model is selected with the same rule:
+#   1. random effects stepped down while the fit is singular:
+#      (1 + yearDiff | vpnummer) -> (1 + yearDiff || vpnummer) -> (1 | vpnummer)
+#      (correlated intercept and slope -> uncorrelated -> intercept only)
+#   2. fixed effects simplified by likelihood-ratio tests (ML), 
+#      Do not remove an effect if part of significant interaction
+#      (interaction first, then main effects); mic_era always kept; when yearDiff is
+#      removed, the random slope goes with it
+#   3. final model refitted with REML (and checked for singularity again)
+# The final models are fitted within this code chunk with the selected formula written into the
+# call (eval(bquote(...))), so lmerTest can compute Satterthwaite tests.
+
+# Terms never removed by the likelihood-ratio tests. mic_era is a covariate; add "yearDiff" to
+# keep years studied in every model (the research question) even when it is not significant.
+KEEP_TERMS <- c("mic_era")
+RE_STEPS <- c("(1 + yearDiff | vpnummer)", "(1 + yearDiff || vpnummer)", "(1 | vpnummer)")
+with_re <- function(fixed, k) update(fixed, paste(". ~ . +", RE_STEPS[k]))
+first_nonsingular <- function(fixed, data, from = 1) {
+  for (k in from:length(RE_STEPS)) {
+    m <- suppressMessages(lmer(with_re(fixed, k), data = data, REML = TRUE))
+    if (!isSingular(m)) return(k)
+  }
+  length(RE_STEPS)
+}
+select_model <- function(fixed, data, keep = KEEP_TERMS, alpha = .05) {
+  k_start <- k <- first_nonsingular(fixed, data) # Chooses random structure with the function above
+  steps <- list()
+  repeat {
+    # Fit lmer with the data
+    m <- suppressMessages(lmer(with_re(fixed, k), data = data, REML = FALSE)) 
+    # drop.scope a built-in stats function that returns removable terms, setdiff removes mic_era
+    cand <- setdiff(drop.scope(terms(fixed)), keep) 
+    # stop if no removable terms
+    if (length(cand) == 0) break 
+    # Refit model without candidate terms and compare with maximum likelihood test
+    p <- sapply(cand, function(t) anova(suppressMessages( # Model refittin
+      lmer(with_re(update(fixed, paste(". ~ . -", t)), k), data = data, REML = FALSE)), m)[["Pr(>Chisq)"]][2])
+    # stop if all terms significant
+    if (max(p) < alpha) break
+    # remove least significant term
+    worst <- cand[which.max(p)]
+    steps[[length(steps) + 1]] <- data.frame(removed = worst, p_LRT = max(p))
+    fixed <- update(fixed, paste(". ~ . -", worst))
+    if (worst == "yearDiff") k <- length(RE_STEPS)   # no random slope without yearDiff
+  }
+  k <- first_nonsingular(fixed, data, from = k)
+  list(formula = with_re(fixed, k), random_start = RE_STEPS[k_start],
+       removed = if (length(steps)) bind_rows(steps) else data.frame(removed = "none", p_LRT = NA))
+}
+selection_all <- list()   # model selection record of every model (printed after the models)
+
+# plotting predicted values for the terms left in the final model (years studied and/or voice group);
+# if neither is left, the data over years studied are shown without a model line
+plot_lmm <- function(model, ylab, title) {
+  terms_plot <- intersect(c("yearDiff", "Voice_Group"), attr(terms(model), "term.labels"))
+  p <- if (length(terms_plot)) {
+    plot_model(model, type = "pred", terms = terms_plot, show.data = TRUE,
+               colors = palette.colors(palette = "Okabe-Ito"))
+  } else {
+    d <- eval(model@call$data, .GlobalEnv)
+    y <- eval(formula(model)[[2]], d)
+    ggplot(data.frame(x = d$yearDiff, y = y), aes(x, y)) + geom_point(alpha = 0.4, na.rm = TRUE)
+  }
+  p + theme_gray(base_size = 15) +
+    labs(x = if (terms_plot[1] %in% "Voice_Group") "Voice Group" else "Years Studied", y = ylab, title = title)
+}
+```
+
+Does Vibrato Frequency Extent (VFE) increase with years studied?
+```{r}
+df$Voice_Group <- relevel(df$Voice_Group, ref = "Treble") #"Non-Treble")
+sel <- select_model(vib_extent_fm_median ~ yearDiff * Voice_Group, df)
+selection_all$VFE <- sel
+model_extent <- eval(bquote(lmer(.(sel$formula), data = df)))
+summary(model_extent)
+
+fig_extent <- plot_lmm(model_extent, expression(VFE ~ "(cents)"), expression(VFE ~ " Marginal Means"))
+fig_extent
+ggsave("VFEMM.pdf", width=9.25, height=5.71)
+
+```
+
+
+Does Vibrato Amplitude Extent (VAE_RMS) increase with years studied?
+```{r}
+sel <- select_model(vib_extent_rmsDepth ~ yearDiff * Voice_Group + mic_era, df)
+selection_all$VAE_RMS <- sel
+model_rms <- eval(bquote(lmer(.(sel$formula), data = df)))
+summary(model_rms)
+
+fig_rms <- plot_lmm(model_rms, expression(VAE[RMS] ~ "(Amplitude Depth)"), expression(VAE[RMS] ~ " Marginal Means"))
+fig_rms
+ggsave("VRMSEMM.pdf", width=9.25, height=5.71)
+```
+Does Vibrato Amplitude Extent increase with years studied for the filtered harmonics?
+Hilbert extent of harmonics H1 ... Hmax (log-scale models, 2008+ recordings)
+```{r harmonic-selection}
+# RE_STEPS, with_re, first_nonsingular and select_model: see the model-selection-helpers chunk
+plot_harmonic <- function(model, label) {
+  plot_model(model, type = "pred", show.data = TRUE,
+             terms = intersect(c("yearDiff", "Voice_Group"), attr(terms(model), "term.labels")),
+             colors = palette.colors(palette = "Okabe-Ito")) +
+    theme_gray(base_size = 15) +
+    labs(x = "Years Studied",
+         y = bquote(VAE[Hilbert]^{.(label)}),
+         title = bquote(VAE[Hilbert]^{.(label)} ~ " Predicted values"),
+         color = "Voice Group")
+}
+```
+
+```{r harmonic-models}
+models_harm <- list()
+figs_harm <- list()
+selection_harm <- list()
+for (h in HARM) {
+  y <- paste0("VAE_Hilbert_", h)
+  d_name <- paste0("dH", h)
+  assign(d_name, df %>% filter(!is.na(.data[[y]]), .data[[y]] > 0)) # Saving a global version of the data for later
+  sel <- select_model(as.formula(paste0("log(", y, ") ~ yearDiff * Voice_Group + mic_era")), get(d_name))
+  selection_harm[[paste0("H", h)]] <- sel$removed
+  # fitted at top level with the formula written into the call, so lmerTest can refit it
+  m <- eval(bquote(lmer(.(sel$formula), data = .(as.name(d_name)))))
+  assign(paste0("model_H", h), m)
+  models_harm[[paste0("H", h)]] <- m
+  cat("\n####", paste0("H", h), "\n"); print(summary(m))
+  if ("yearDiff" %in% attr(terms(m), "term.labels")) {
+    figs_harm[[paste0("H", h)]] <- plot_harmonic(m, paste0("H", h))
+    ggsave(paste0("VAE_H", h, "MM.pdf"), figs_harm[[paste0("H", h)]], width = 9.25, height = 5.71)
+  }
+}
+
+# model selection, final structures, singularity, % change per year
+bind_rows(selection_harm, .id = "harmonic") %>% kable(digits = 3, caption = "Terms removed (LRT, ML)")
+tibble(harmonic  = names(models_harm),
+       recordings = sapply(models_harm, nobs),
+       fixed     = sapply(models_harm, function(m) paste(attr(terms(m), "term.labels"), collapse = " + ")),
+       random    = sapply(models_harm, function(m) paste(deparse(findbars(formula(m))[[1]]), collapse = "")),
+       singular  = sapply(models_harm, isSingular),
+       pct_per_year = sapply(models_harm, function(m)
+         if ("yearDiff" %in% names(fixef(m))) 100 * (exp(fixef(m)[["yearDiff"]]) - 1) else NA)) %>%
+  kable(digits = 2)
+
+# all harmonics with a yearDiff effect in one figure
+if (length(figs_harm)) {
+  combined_harm <- wrap_plots(figs_harm, ncol = 2) +
+    plot_layout(guides = "collect") +
+    plot_annotation(tag_levels = "A")
+  print(combined_harm)
+  ggsave("VAE_Harmonics_Combined.pdf", combined_harm, width = 12, height = 4 * ceiling(length(figs_harm) / 2))
+}
+```
+Non-Treble EMM for H2
+```{r non-treble H2}
+summary(emtrends(models_harm$H2, ~ Voice_Group, var = "yearDiff", lmer.df = "satterthwaite"), infer = TRUE)
+```
+So Non-Treble did increase over years studied.
+
+Combined Figure log(H2) / log(H5)
+```{r harmonic-h2-h5-combined}
+# H2 and H5 on the model (log) scale: emmeans lines + CI ribbons, log data points
+plot_log_harm <- function(h) {
+  m <- models_harm[[h]]
+  d <- get(paste0("d", h))
+  y <- paste0("VAE_Hilbert_", sub("H", "", h))
+  yrs <- seq(min(d$yearDiff, na.rm = TRUE), max(d$yearDiff, na.rm = TRUE), length.out = 25)
+  pred <- as.data.frame(emmeans(m, c("yearDiff", "Voice_Group"),
+                                at = list(yearDiff = yrs), lmer.df = "satterthwaite"))
+  cols <- unname(palette.colors(palette = "Okabe-Ito"))[1:2]
+  ggplot() +
+    geom_point(data = d, aes(yearDiff, log(.data[[y]]), colour = Voice_Group),
+               alpha = 0.35, size = 1.6) +
+    geom_ribbon(data = pred, aes(yearDiff, ymin = lower.CL, ymax = upper.CL, fill = Voice_Group),
+                alpha = 0.2) +
+    geom_line(data = pred, aes(yearDiff, emmean, colour = Voice_Group), linewidth = 1) +
+    scale_colour_manual(values = cols) + scale_fill_manual(values = cols) +
+    theme_gray(base_size = 15) +
+    labs(x = "Years Studied",
+         y = bquote(log(VAE[Hilbert]^{.(h)})),
+         title = bquote(log(VAE[Hilbert]^{.(h)}) ~ " Marginal Means"),
+         colour = "Voice Group", fill = "Voice Group")
+}
+
+combined_H2H5 <- (plot_log_harm("H2") / plot_log_harm("H5")) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "A")
+
+combined_H2H5
+ggsave("VAE_H2_H5_Combined.pdf", combined_H2H5, width = 9.25, height = 11.42)
+```
+Principal component #1 of harmonics H1 ... Hmax
+```{r}
+# loadings, eigenvalues and explained variance of the VAE PCA from 03
+kable(read.csv(file.path(RUN_DIR, "pca_loadings_am.csv"), row.names = 1), digits = 2,
+      caption = "PCA of the VAE of harmonics H1 ... Hmax (standardised)")
+
+sel <- select_model(VAEPC1 ~ yearDiff * Voice_Group + mic_era, df)
+selection_all$VAE_PC1 <- sel
+model_harm1 <- eval(bquote(lmer(.(sel$formula), data = df)))
+summary(model_harm1)
+
+fig_amPC1 <- plot_lmm(model_harm1, expression(VAE[Hilbert]^{PC1}), expression(VAE[Hilbert]^{PC1} ~ " Marginal Means"))
+fig_amPC1
+#ggsave("VAE1MM.pdf", width=9.25, height=5.71)
+```
+Principal component #2 of harmonics H1 ... Hmax
+```{r}
+sel <- select_model(VAEPC2_log ~ yearDiff * Voice_Group + mic_era, df)
+selection_all$VAE_PC2 <- sel
+model_harm2 <- eval(bquote(lmer(.(sel$formula), data = df)))
+summary(model_harm2)
+
+fig_amPC2 <- plot_lmm(model_harm2, expression(log(VAE[Hilbert]^{PC2})), expression(log(VAE[Hilbert]^{PC2}) ~ " Marginal Means"))
+fig_amPC2
+ggsave("VAEPC2MM.pdf", width=9.25, height=5.71)
+```
+
+Do regularity measures increase with years studied?
+```{r}
+sel <- select_model(RegPC1 ~ yearDiff * Voice_Group, df)
+selection_all$RegPC1 <- sel
+model_reg <- eval(bquote(lmer(.(sel$formula), data = df)))
+summary(model_reg)
+
+fig_reg <- plot_lmm(model_reg, expression(Reg[PC1]), "Vibrato Regularity (RegPC1) Marginal Means")
+fig_reg
+ggsave("RegPC1MM.pdf", width=9.25, height=5.71)
+```
+
+Does Determinism alone increase with years studied?
+```{r}
+sel <- select_model(Det_median ~ yearDiff * Voice_Group, df)
+selection_all$Det <- sel
+model_reg_det <- eval(bquote(lmer(.(sel$formula), data = df)))
+summary(model_reg_det)
+
+fig_det <- plot_lmm(model_reg_det, expression(Det), "Determinism Marginal Means")
+fig_det
+ggsave("RegDet.pdf", width=9.25, height=5.71)
+res <- resid(model_reg_det)
+fitted <- fitted(model_reg_det)
+
+plot(fitted, res)
+abline(h = 0, col = "red")
+qqnorm(res)
+qqline(res, col = "red")
+
+combined_fig <- (fig_reg / fig_det) +
+  plot_annotation(tag_levels = "A")
+
+combined_fig
+ggsave("RegDetCombined.pdf", width=9.25, height=11.42)
+
+
+```
+
+
+Estimating a range for which limited year-to-year change in vibrato rate occurs
+Calculate year-to-year delta
+Run a generalized additive model
+Plot
+Calculate the range for which the CI of the fit contains zero
+```{r}
+df_drift <- df %>%
+  arrange(vpnummer, yearDiff) %>%
+  group_by(vpnummer) %>%
+  mutate(
+    vib_next = lead(vib_rate_fm_median),
+    delta = vib_next - vib_rate_fm_median
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(delta)) %>%
+  mutate(vpnummer_f = factor(vpnummer))          # singer as factor for the random effect
+
+# random intercept per singer: pairs of recordings from the same singer are not independent
+gam_model <- gam(
+  delta ~ s(vib_rate_fm_median, k = 10) + s(vpnummer_f, bs = "re"),
+  data = df_drift,
+  method = "REML"
+)
+
+summary(gam_model)
+
+# -----------------------------
+# Smooth prediction grid
+# -----------------------------
+x_seq <- seq(
+  min(df_drift$vib_rate_fm_median, na.rm = TRUE),
+  max(df_drift$vib_rate_fm_median, na.rm = TRUE),
+  length.out = 300
+)
+
+# population-level prediction: the singer random effect is excluded
+pred <- predict(
+  gam_model,
+  newdata = data.frame(vib_rate_fm_median = x_seq,
+                       vpnummer_f = df_drift$vpnummer_f[1]),   # any level; excluded below
+  exclude = "s(vpnummer_f)",
+  se.fit = TRUE
+)
+
+plot_df <- data.frame(
+  x = x_seq,
+  fit = pred$fit,
+  upper = pred$fit + 2 * pred$se.fit,
+  lower = pred$fit - 2 * pred$se.fit
+)
+
+# -----------------------------
+# Sample-derived stable region
+# -----------------------------
+# Possible equilibrium? Where the smooth crosses delta = 0 (the crossing nearest the
+# median rate if there are several). 
+# "Stable" region: the contiguous range around
+# it where the band includes 0, i.e. no detectable drift to the next recording.
+cross <- which(diff(sign(plot_df$fit)) != 0)
+if (length(cross) == 0) stop("the GAM smooth never crosses 0: no equilibrium rate")
+i_eq <- cross[which.min(abs(plot_df$x[cross] - median(df_drift$vib_rate_fm_median)))]
+x_eq <- with(plot_df, x[i_eq] - fit[i_eq] * (x[i_eq + 1] - x[i_eq]) / (fit[i_eq + 1] - fit[i_eq]))
+
+in_band <- plot_df$lower <= 0 & plot_df$upper >= 0
+run_id  <- cumsum(c(TRUE, diff(in_band) != 0))
+stable  <- which(run_id == run_id[i_eq] & in_band)
+stable_lo <- plot_df$x[min(stable)]
+stable_hi <- plot_df$x[max(stable)]
+
+#cat(sprintf("equilibrium rate: %.2f Hz; stable region: %.2f-%.2f Hz\n",
+#            x_eq, stable_lo, stable_hi))
+cat(sprintf("stable region: %.2f-%.2f Hz\n",
+            stable_lo, stable_hi))
+cat(sprintf("recordings in the stable region: %.1f %%\n",
+            100 * mean(df_drift$vib_rate_fm_median >= stable_lo &
+                       df_drift$vib_rate_fm_median <= stable_hi)))
+
+x_min <- min(plot_df$x); x_max <- max(plot_df$x)
+regions <- tibble(
+  label = c("Slow", "Stable", "Fast"),
+  xmin  = c(-Inf, stable_lo, stable_hi),
+  xmax  = c(stable_lo, stable_hi, Inf),
+  x_lab = c((x_min + stable_lo) / 2, (stable_lo + stable_hi) / 2, (stable_hi + x_max) / 2),
+  fill  = c("#0072B2", "#B3B3B3", "#D55E00"),
+  alpha = c(0.18, 0.12, 0.25)
+) %>%
+  filter(c(stable_lo > x_min, TRUE, stable_hi < x_max))
+# -----------------------------
+# Plot (regions first, so they sit behind the data)
+# -----------------------------
+pct_stable <- 100 * mean(df_drift$vib_rate_fm_median >= stable_lo &
+                         df_drift$vib_rate_fm_median <= stable_hi)
+
+bounds <- tibble(x = c(stable_lo, stable_hi)) %>%
+  filter(x > x_min, x < x_max)                    # only bounds inside the data
+
+p <- ggplot() +
+
+  # regions
+  geom_rect(
+    data = regions,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf, fill = fill),
+    alpha = 0.08, inherit.aes = FALSE
+  ) +
+  scale_fill_identity() +
+
+  # raw data
+  geom_point(
+    data = df_drift,
+    aes(x = vib_rate_fm_median, y = delta),
+    alpha = 0.08,
+    size = 1
+  ) +
+
+  # uncertainty band
+  geom_ribbon(
+    data = plot_df,
+    aes(x = x, ymin = lower, ymax = upper),
+    alpha = 0.18,
+    fill = "red"
+  ) +
+
+  # GAM smooth
+  geom_line(
+    data = plot_df,
+    aes(x = x, y = fit),
+    linewidth = 1.2,
+    color = "red"
+  ) +
+
+  # equilibrium reference
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.6
+  ) +
+
+  # region bounds and their values
+  geom_vline(
+    data = bounds,
+    aes(xintercept = x),
+    linetype = "dotted", linewidth = 0.6, color = "grey30"
+  ) +
+  geom_label(
+    data = bounds,
+    aes(x = x, y = -Inf, label = sprintf("%.2f Hz", x)),
+    vjust = -0.3, size = 3.3, label.size = 0, fill = "white", alpha = 0.8
+  ) +
+
+  # equilibrium rate. 
+  # Seems like this would have been relevant if we had a close to linear fit and strong evidence of regression
+  #("point", x = x_eq, y = 0, size = 2.8, shape = 21,
+  #         fill = "white", color = "black", stroke = 1) +
+  #annotate("label", x = x_eq, y = 0, label = sprintf("%.2f Hz", x_eq),
+  #         vjust = -0.6, size = 3.3, label.size = 0, fill = "white", alpha = 0.8) +
+
+  # region labels
+  geom_text(
+    data = regions,
+    aes(x = x_lab, y = Inf, label = label),
+    vjust = 2, fontface = "bold", inherit.aes = FALSE
+  ) +
+
+  # theme
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(linewidth = 0.3, color = "grey85"),
+    plot.title = element_text(face = "bold"),
+    axis.title = element_text(face = "bold")
+  ) +
+
+  labs(
+    x = expression(VR[i]~" "~(Hz)),
+    y = expression(Delta~VR[i+1]~" "~(Hz)),
+    title = Delta~VR~" Recording-to-Recording Stability",
+    subtitle = sprintf("Stable range %.2f\u2013%.2f Hz; %.1f %% of recordings",
+                       stable_lo, stable_hi, pct_stable)
+  )
+
+p
+
+# -----------------------------
+# Save
+# -----------------------------
+ggsave(
+  filename = "GAMRegression.pdf",
+  plot = p,
+  width = 7,
+  height = 4.5,
+  device = cairo_pdf
+)
+```
+
+Longitudinal VR Regression
+Set "fast" and "slow" recordings based on those outside of the "stable" range
+Follow up with a simulation to establish if observed regression exceeds that expected from these artificial baselines.
+```{r}
+df_long <- df %>%
+  arrange(vpnummer, yearDiff) %>%
+  group_by(vpnummer) %>%
+  mutate(
+    yearDiff  # or just row_number()
+  ) %>%
+  ungroup()
+
+#Let's do these
+norm_min <- stable_lo# 5, common anecdotal citation
+norm_max <- stable_hi# 7, common anecdotal citation
+
+df_long <- df_long %>%
+  group_by(vpnummer) %>%
+  mutate(
+    baseline = first(vib_rate_fm_median),
+    type = case_when(
+      baseline < norm_min ~ "slow",
+      baseline > norm_max ~ "fast",
+      TRUE ~ "stable"
+    )
+  ) %>%
+  ungroup()
+
+
+df_long$type <- factor(df_long$type,
+                       levels = c("stable", "slow", "fast"))
+#df_long$type <- relevel(df_long$type, ref = "stable")
+
+model_long <- lmer(
+  vib_rate_fm_median ~ yearDiff * type + Voice_Group + (yearDiff | vpnummer),
+  data = df_long #%>% filter(type != "stable")
+)
+
+model_long <- lmer(
+  vib_rate_fm_median ~ yearDiff * type + (yearDiff | vpnummer),
+  data = df_long #%>% filter(type != "stable")
+)
+
+model_long_3 <- lmer(
+  vib_rate_fm_median ~ yearDiff * type + (yearDiff | vpnummer),
+  data = df_long #%>% filter(type != "stable")
+)
+
+model_long_1 <- lmer(
+  vib_rate_fm_median ~ yearDiff * type + (1 | vpnummer),
+  data = df_long #%>% filter(type != "stable")
+)
+
+model_long_2 <- lmer(
+vib_rate_fm_median ~ yearDiff * type + (yearDiff || vpnummer),
+  data = df_long #%>% filter(type != "stable")
+)
+
+anova(model_long_1, model_long_2, model_long_3)
+
+summary(model_long)
+
+```
+So the non-stable groups did change over time. Did it beat statistical mean regression?
+
+Reviewer 2 Question 6: What if you compare the calculated "stable" range at the beginning and end of studies
+```{r vr-stable-by-period}
+# Stable vibrato-rate range by stage of study (Reviewer 3, exploratory).
+# Same GAM as the main stable-range chunk (delta ~ s(VR, k = 10) + singer random intercepts, REML,
+# band = fit +- 2 SE), fitted separately to pairs of consecutive recordings that both lie in
+# years 1-2 [0, 2), 2-3 [1, 3) or 3-4 [2, 4]. Pairs spanning two periods drop out; 2-3
+# overlaps its neighbours. Per period also: slope of change on current rate (lm, 95% CI),
+# correlation of consecutive rates, SD this/next recording with Pitman-Morgan test.
+pairs_all <- df %>%
+  arrange(vpnummer, yearDiff) %>%
+  group_by(vpnummer) %>%
+  mutate(vr_next = lead(vib_rate_fm_median), year_next = lead(yearDiff)) %>%
+  ungroup() %>%
+  filter(!is.na(vr_next)) %>%
+  mutate(delta = vr_next - vib_rate_fm_median, vpnummer_f = factor(vpnummer))
+
+stable_band <- function(d) {
+  m <- gam(delta ~ s(vib_rate_fm_median, k = 10) + s(vpnummer_f, bs = "re"), data = d, method = "REML")
+  x <- seq(min(d$vib_rate_fm_median), max(d$vib_rate_fm_median), length.out = 300)
+  p <- predict(m, newdata = data.frame(vib_rate_fm_median = x, vpnummer_f = d$vpnummer_f[1]),
+               exclude = "s(vpnummer_f)", se.fit = TRUE)
+  band <- data.frame(x = x, fit = p$fit, lower = p$fit - 2 * p$se.fit, upper = p$fit + 2 * p$se.fit)
+  in_band <- band$lower <= 0 & band$upper >= 0
+  cross <- which(diff(sign(band$fit)) != 0)
+  lo <- hi <- NA_real_
+  if (length(cross) > 0) {
+    i_eq <- cross[which.min(abs(x[cross] - median(d$vib_rate_fm_median)))]
+    run_id <- cumsum(c(TRUE, diff(in_band) != 0))
+    st <- which(run_id == run_id[i_eq] & in_band)
+    lo <- x[min(st)]; hi <- x[max(st)]
+  }
+  list(model = m, band = band, lo = lo, hi = hi, no_drift = all(in_band))
+}
+
+PERIODS_VR <- list("Years 1-2" = c(0, 2), "Years 2-3" = c(1, 3), "Years 3-4" = c(2, 4 + 1e-9))
+period_fits <- list()
+period_tab <- bind_rows(lapply(names(PERIODS_VR), function(nm) {
+  a <- PERIODS_VR[[nm]][1]; b <- PERIODS_VR[[nm]][2]
+  d <- pairs_all %>% filter(yearDiff >= a, yearDiff < b, year_next >= a, year_next < b) %>% droplevels()
+  f <- stable_band(d); period_fits[[nm]] <<- f
+  sl <- lm(delta ~ vib_rate_fm_median, data = d)
+  ci <- confint(sl)["vib_rate_fm_median", ]
+  n <- nrow(d); r <- cor(d$vib_rate_fm_median, d$vr_next)
+  s1 <- sd(d$vib_rate_fm_median); s2 <- sd(d$vr_next)
+  t_pm <- (s1^2 - s2^2) * sqrt(n - 2) / (2 * s1 * s2 * sqrt(1 - r^2))   # Pitman-Morgan
+  tibble(period = nm, pairs = n, singers = n_distinct(d$vpnummer),
+         stable_lo = f$lo, stable_hi = f$hi, no_drift = f$no_drift,
+         slope = coef(sl)[2], slope_lo = ci[1], slope_hi = ci[2],
+         r_consecutive = r, sd_this = s1, sd_next = s2,
+         pitman_morgan_t = t_pm, pitman_morgan_p = 2 * pt(-abs(t_pm), n - 2),
+         median_abs_change = median(abs(d$delta)),
+         median_gap_years = median(d$year_next - d$yearDiff))
+}))
+kable(period_tab, digits = 3,
+      caption = "Stable vibrato-rate range and recording-to-recording change by stage of study (exploratory)")
+#write.csv(period_tab, "Table_S_VR_stable_by_period.csv", row.names = FALSE)
+
+band_df <- bind_rows(lapply(names(period_fits), function(nm) mutate(period_fits[[nm]]$band, period = nm)))
+lab_df <- period_tab %>%
+  mutate(label = ifelse(no_drift, "no systematic change",
+                        sprintf("stable %.2f-%.2f Hz", stable_lo, stable_hi)))
+fig_vr_periods <- ggplot(band_df, aes(x, fit)) +
+  geom_rect(data = filter(lab_df, !no_drift), inherit.aes = FALSE,
+            aes(xmin = stable_lo, xmax = stable_hi, ymin = -Inf, ymax = Inf), fill = "#B3B3B3", alpha = 0.3) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "grey80") +
+  geom_line(linewidth = 0.9) +
+  geom_hline(yintercept = 0, linetype = "dotted", colour = "grey40") +
+  geom_text(data = lab_df, inherit.aes = FALSE, aes(x = -Inf, y = Inf, label = label),
+            hjust = -0.05, vjust = 1.5, size = 4) +
+  facet_wrap(~ period) +
+  theme_gray(base_size = 15) +
+  labs(x = "Vibrato rate (Hz)", y = "Change to next recording (Hz)",
+       title = "Recording-to-recording change in vibrato rate by stage of study")
+fig_vr_periods
+ggsave("VR_stable_by_period.pdf", fig_vr_periods, width = 12, height = 4.5)
+```
+This would seem to give descriptive evidence that within-subject VR stabilizes, but could also be that it's easier to measure as VFE increases over years studied.
+
+
+Reviewer 3 Detailed Response #12
+Quantifying regression to the mean incorporating estimated measurement error:
+```{r rtm-null}
+#To provide a conservative test of change beyond regression to the mean:
+
+#1. Measurement error of the vibrato rate (bias and SD of the estimation error) was estimated from synthesized recordings (Madde) for vibrato extent levels < 20, 20–25 and > 25 cents.
+#2. Each recording's rate was corrected for the bias of its extent level; the observed group model was fitted to these corrected rates.
+#3. Each singer's corrected rates were shuffled across their recording dates, and
+#4. normally distributed random noise was added using the SD of the estimation error of each recording's extent level.
+#5. The recordings were reclassified into slow, stable and fast groups from the shuffled first recording, using the bounds calculated from the GAM, and the group model was refitted.
+#6. Steps 3–5 were repeated 1,000 times; the observed coefficients were compared with this null distribution.
+set.seed(2026)
+B <- 1000
+ADD_NOISE <- TRUE
+
+# Rate error per extent level, exported by 01_Vibrato_Rate_and_Extent_Methods.ipynb
+# (Madde sweep, middle 1 s; bias = mean error, sd = SD of all errors).
+# Each recording uses the row of its extent bin; levels with too few files take the values of the
+# nearest level with enough (column source_cents).
+MADDE_ERROR_CSV <- "madde_rate_error_by_extent.csv"
+if (!file.exists(MADDE_ERROR_CSV))
+  stop(MADDE_ERROR_CSV, " not found: run the export cell of the methods notebook and copy the file here")
+MADDE_ERR <- read.csv(MADDE_ERROR_CSV, stringsAsFactors = FALSE) %>%
+  mutate(lo = as.numeric(lo), hi = as.numeric(hi)) %>%
+  arrange(lo)
+cat("Madde rate error from", MADDE_ERROR_CSV, "- rate column:", unique(MADDE_ERR$rate_col),
+    "- extents >=", unique(MADDE_ERR$min_extent), "cents\n")
+
+null_dat <- df_long %>%
+  arrange(vpnummer, yearDiff) %>%
+  mutate(bin = cut(vib_extent_fm_median, c(MADDE_ERR$lo, Inf), labels = MADDE_ERR$bin, right = FALSE)) %>%
+  mutate(bin = as.character(bin)) %>%
+  left_join(MADDE_ERR %>% select(bin, bias, sd), by = "bin") %>%
+  mutate(bin = factor(bin, levels = MADDE_ERR$bin)) %>%
+  mutate(rate = vib_rate_fm_median - bias)                      # bias-corrected rate
+kable(null_dat %>% count(bin, name = "recordings") %>% mutate(bin = as.character(bin)) %>%
+        left_join(MADDE_ERR, by = "bin") %>%
+        select(bin, recordings, bias, sd, madde_row),
+      caption = "Recordings per extent bin and the Madde rate error used")
+
+grp_coef <- function(d) {
+  d <- d %>% arrange(vpnummer, yearDiff) %>% group_by(vpnummer) %>%
+    mutate(baseline = first(rate)) %>% ungroup() %>%
+    mutate(type = factor(case_when(baseline < norm_min ~ "slow", baseline > norm_max ~ "fast",
+                                   TRUE ~ "stable"), levels = c("stable", "slow", "fast")))
+  m <- suppressMessages(suppressWarnings(lme4::lmer(rate ~ yearDiff * type + (yearDiff | vpnummer), data = d)))
+  fe <- fixef(m)
+  c(slow = unname(fe["yearDiff:typeslow"]), fast = unname(fe["yearDiff:typefast"]))
+}
+
+obs_coef <- grp_coef(null_dat)
+null_stats <- t(replicate(B, {
+  d <- null_dat %>%
+    group_by(vpnummer) %>%
+    mutate(k = sample(n()), rate = rate[k], sd = sd[k]) %>%      # shuffle rate with its own error
+    ungroup()
+  if (ADD_NOISE) d <- d %>% mutate(rate = rate + rnorm(n(), 0, sd))
+  grp_coef(d)
+}))
+
+null_table <- bind_rows(lapply(c("slow", "fast"), function(g) {
+  side <- if (g == "slow") 1 else -1
+  nul <- na.omit(null_stats[, g])
+  tibble(term = paste0("yearDiff:type", g), observed = obs_coef[[g]],
+         null_mean = mean(nul), null_2.5 = quantile(nul, .025), null_97.5 = quantile(nul, .975),
+         p_null = (1 + sum(side * nul >= side * obs_coef[[g]])) / (length(nul) + 1),
+         excess = obs_coef[[g]] - mean(nul),
+         excess_2.5 = obs_coef[[g]] - quantile(nul, .975), excess_97.5 = obs_coef[[g]] - quantile(nul, .025),
+         n_perm = length(nul))
+}))
+kable(null_table, digits = 3, caption = paste0(
+  "Group model on bias-corrected rates against the permutation null",
+  if (ADD_NOISE) " with added Madde rate error (conservative)" else "",
+  "; p one-sided (slow: larger, fast: more negative); excess = observed - null mean"))
+
+as_tibble(null_stats) %>%
+  pivot_longer(everything(), names_to = "group") %>%
+  mutate(group = factor(group, levels = c("slow", "fast"))) %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 40, fill = "grey70") +
+  geom_vline(data = tibble(group = factor(c("slow", "fast"), levels = c("slow", "fast")),
+                           value = obs_coef[c("slow", "fast")]),
+             aes(xintercept = value), colour = "#D55E00", linewidth = 1) +
+  facet_wrap(~ group, scales = "free") +
+  labs(x = "yearDiff x group coefficient (Hz / year, vs. stable)", y = "Permutations",
+       title = paste0("Observed coefficients vs. permutation null",
+                      if (ADD_NOISE) " with added rate error" else ""))
+ggsave(paste0("VR_null", if (ADD_NOISE) "_with_error" else "", ".pdf"), width = 11, height = 4)
+#write.csv(null_table, paste0("Table_S_VR_null", if (ADD_NOISE) "_with_error" else "", ".csv"), row.names = FALSE)
+```
+Both slow and fast groups' observed effects were completely consistent with a simulation in which development was modeled as intra-singer variation plus simulated measurement error at low VFE.
+
+Plot the regression with the expected regression to the mean trajectories as dotted lines
+```{r}
+GROUP_COLS <- c(stable = "#000000", slow = "#0072B2", fast = "#D55E00")   # Okabe-Ito
+# mean interaction (yearDiff x group) under regression to the mean only,
+# from the permutation chunk (vibrato-only windows); replace if you rerun it
+NULL_INT <- setNames(null_table$null_mean, sub("yearDiff:type", "", null_table$term))
+pred <- as.data.frame(ggpredict(model_long, terms = c("yearDiff [0:4 by=0.1]", "type"))) %>%
+  mutate(type = factor(as.character(group), levels = names(GROUP_COLS)))
+
+b <- fixef(model_long)
+null_lines <- bind_rows(lapply(names(NULL_INT), function(g) {
+  tibble(x = seq(0, 4, by = 0.1),
+         predicted = b[["(Intercept)"]] + b[[paste0("type", g)]] +
+                     (b[["yearDiff"]] + NULL_INT[[g]]) * x,
+         type = factor(g, levels = names(GROUP_COLS)))
+}))
+
+fig_rate <- ggplot() +
+  geom_point(data = df_long, aes(yearDiff, vib_rate_fm_median, colour = type),
+             alpha = 0.3, size = 1) +
+  geom_ribbon(data = pred, aes(x, ymin = conf.low, ymax = conf.high, fill = type), alpha = 0.15) +
+  geom_line(data = pred, aes(x, predicted, colour = type, linetype = "Model"), linewidth = 1) +
+  geom_line(data = null_lines, aes(x, predicted, colour = type,
+                                   linetype = "Regression to the mean only"), linewidth = 0.8) +
+  scale_colour_manual(values = GROUP_COLS, name = "Initial vibrato group") +
+  scale_fill_manual(values = GROUP_COLS, guide = "none") +
+  scale_linetype_manual(values = c("Model" = "solid", "Regression to the mean only" = "dashed"),
+                        name = NULL) +
+  labs(x = "Years studied", y = "VR (Hz)", title = "Predicted VR by initial group") +
+  theme_bw(base_size = 15)
+fig_rate
+#ggsave("VREMM.pdf", fig_rate, width = 7, height = 4.5)
+```
+Observed patterns do not exceed statistical mean regression.
+
+Descriptive investigation: Does VFE change with slow, medium, or fast vibrato?
+```{r}
+# each recording grouped by its OWN vibrato rate (not the singer's baseline group used in
+# the regression model): slow < stable range < fast, with the GAM-derived bounds
+df_rec <- df_long %>%
+  mutate(rec_type = case_when(
+           vib_rate_fm_median < norm_min ~ "slow",
+           vib_rate_fm_median > norm_max ~ "fast",
+           TRUE ~ "stable"),
+         rec_type = factor(rec_type, levels = c("slow", "stable", "fast")))
+
+df_rec %>%
+  group_by(rec_type) %>%
+  summarize(recordings = n(), singers = n_distinct(vpnummer),
+            median = median(vib_extent_fm_median, na.rm = TRUE),
+            q1 = quantile(vib_extent_fm_median, 0.25, na.rm = TRUE),
+            q3 = quantile(vib_extent_fm_median, 0.75, na.rm = TRUE)) %>%
+  kable(digits = 1, caption = sprintf("VFE by each recording's own vibrato rate (stable: %.2f-%.2f Hz)",
+                                      norm_min, norm_max))
+
+# recording-level association of rate and extent (descriptive; repeated measures per singer)
+cor.test(df_rec$vib_rate_fm_median, df_rec$vib_extent_fm_median, method = "spearman", exact = FALSE)
+
+fig_VibComp <- ggplot(df_rec, aes(x = rec_type, y = vib_extent_fm_median, fill = rec_type)) +
+  geom_violin(color = "black", trim = FALSE, alpha = 0.8) +
+  geom_jitter(color = "black", width = 0.15, alpha = 0.4, size = 1.2) +
+  scale_fill_manual(values = c(slow = "#0072B2", stable = "#B3B3B3", fast = "#D55E00")) +
+  labs(title = "Vibrato Extent by Vibrato Rate Grouping",
+       x = "Vibrato rate group", y = "VFE (Cents)") +
+  theme_minimal()
+fig_VibComp
+ggsave("VibRateExtentComp.pdf", fig_VibComp, width = 7, height = 4.5)
+```
+
+
+Significance correction, full effects table of the final LMMs, and the tables for the paper
+My apologies for the horrible readability in order to get R to compile LaTeX.
+Part 1 is are the final models and significance correction
+Parts 2-4 are formatting
+```{r lmm-effects-table}
+# =========================================================
+# 1. FINAL MODELS, EXTRACTION (Satterthwaite) AND BH CORRECTION
+# =========================================================
+# name in the registry = name used in the tables and in all_tests$model
+final_models <- c(list(
+  "VFE"           = model_extent,
+  "VAE_RMS"       = model_rms,
+  "VAE_PC1"       = model_harm1,
+  "log(VAE_PC2)"  = model_harm2),
+  setNames(models_harm, paste0("log(VAE_", names(models_harm), ")")),   # H1 ... Hmax
+  list(
+  "RegPC1"        = model_reg,
+  "Det"           = model_reg_det,
+  "VR_Regression" = model_long))
+
+# FDR family: TRUE = one family for all measures of interest (default);
+# FALSE = the per-harmonic models form their own family (exploratory decomposition of the PCs)
+ONE_FAMILY <- TRUE
+
+# every parameter of every model: fixed effects (with intercept) and random effects
+all_params <- bind_rows(lapply(names(final_models), function(nm) {
+  as.data.frame(parameters::model_parameters(final_models[[nm]], effects = "all",
+                                             ci_method = "satterthwaite", ci_random = FALSE)) %>%
+    transmute(model = nm, effect = Effects, term = Parameter, estimate = Coefficient,
+              std_error = SE, ci_low = CI_low, ci_high = CI_high,
+              t_value = t, df = df_error, p_raw = p)
+}))
+
+# FDR family: all fixed effects of all final models except the intercepts
+all_tests <- all_params %>%
+  filter(effect == "fixed", term != "(Intercept)") %>%
+  mutate(family = if (ONE_FAMILY) "all" else ifelse(grepl("^log\\(VAE_H", model), "harmonics", "main")) %>%
+  group_by(family) %>%
+  mutate(p_fdr = p.adjust(p_raw, method = "BH")) %>%
+  ungroup() %>%
+  select(-family)
+all_params <- all_params %>%
+  left_join(all_tests %>% select(model, term, p_fdr), by = c("model", "term"))
+
+# =========================================================
+# 2. LABELS AND FORMATTING
+# =========================================================
+MODEL_LABELS <- c(
+  "VFE"           = "Vibrato frequency extent (VFE, cents)",
+  "VAE_RMS"       = "VAE RMS",
+  "VAE_PC1"       = "VAE PC1",
+  "log(VAE_PC2)"  = "log VAE PC2",
+  setNames(paste("log VAE", names(models_harm)), paste0("log(VAE_", names(models_harm), ")")),
+  "RegPC1"        = "Regularity (RegPC1)",
+  "Det"           = "Determinism (DET, x 10^-4)",                          # CHANGED: scaled
+  "VR_Regression" = "Vibrato rate by baseline group (Hz)")
+# NEW: LaTeX headings with formulas (written as is, not escaped); other models use MODEL_LABELS
+MODEL_LABELS_TEX <- c(
+  "VAE_RMS"      = "$VAE_{RMS}$",
+  "VAE_PC1"      = "$VAE^{\\text{PC1}}_{\\text{Hilbert}}$",
+  "log(VAE_PC2)" = "$\\log(VAE^{\\text{PC2}}_{\\text{Hilbert}})$",
+  setNames(sprintf("$\\log(VAE^{\\text{%s}}_{\\text{Hilbert}})$", names(models_harm)),
+           paste0("log(VAE_", names(models_harm), ")")),
+  "Det"          = "Determinism (DET, $\\times 10^{-4}$)")
+# NEW: printed estimates of these models are multiplied by 10^-exponent (Det: x 10^4, shown
+# as "x 10^-4" in the heading); all_params, all_tests and the CSVs stay unscaled
+EST_EXP <- c("Det" = -4)
+TERM_PARTS <- c(                           # coefficient name piece -> label (plain text)
+  "(Intercept)"          = "Intercept",
+  "yearDiff"             = "Years studied",
+  "Voice_GroupTreble"    = "Treble (ref. Non-Treble)",
+  "Voice_GroupNon-Treble"= "Non-Treble (ref. Treble)",
+  "typeslow"             = "Slow baseline (ref. stable)",
+  "typefast"             = "Fast baseline (ref. stable)",
+  # random effects
+  "SD (Intercept)"       = "SD intercept (singer)",
+  "SD (yearDiff)"        = "SD years studied (singer)",
+  "Cor (Intercept~yearDiff)" = "Correlation intercept, years studied",
+  "SD (Observations)"    = "Residual SD")
+# microphone era: with treatment contrasts every mic_era term is compared with the same (first) level
+mic_lev <- levels(model_rms@frame$mic_era)
+TERM_PARTS <- c(TERM_PARTS, setNames(sprintf("Mic era %s (ref. %s)", mic_lev[-1], mic_lev[1]),
+                                     paste0("mic_era", mic_lev[-1])))
+if (!exists("tex_esc")) tex_esc <- function(x) {
+  x <- gsub("([%&#_])", "\\\\\\1", x)
+  x <- gsub("<=", "$\\\\leq$", x); x <- gsub(">=", "$\\\\geq$", x)
+  x <- gsub("(?<![$\\\\a-z])<(?!=)", "$<$", x, perl = TRUE)
+  gsub("(?<![$\\\\a-z])>(?!=)", "$>$", x, perl = TRUE)
+}
+term_label <- function(term, tex = FALSE) sapply(term, function(t) {
+  if (t %in% names(TERM_PARTS)) {                          # whole name known (intercept, random effects)
+    parts <- t
+  } else parts <- strsplit(t, ":", fixed = TRUE)[[1]]
+  lab <- ifelse(parts %in% names(TERM_PARTS), TERM_PARTS[parts], parts)
+  if (tex) lab <- tex_esc(lab)
+  if (length(parts) > 1) lab <- sub(" \\(ref\\..*\\)$", "", lab)   # interactions: no ref. text
+  paste(lab, collapse = if (tex) " $\\times$ " else " x ")
+}, USE.NAMES = FALSE)
+fnum <- function(x) {                     # 3 significant digits, no scientific notation
+  out <- formatC(signif(x, 3), format = "fg", digits = 3, flag = "#")
+  sub("\\.$", "", trimws(out))
+}
+fp  <- function(p) ifelse(is.na(p), "", ifelse(p < .001, "< .001", sub("^0", "", sprintf("%.3f", p))))
+fci <- function(est, lo, hi) ifelse(is.na(lo), fnum(est), sprintf("%s [%s, %s]", fnum(est), fnum(lo), fnum(hi)))
+minus <- function(x) gsub("(^|[ \\[])-", "\\1$-$", x)            # proper minus signs
+
+format_rows <- function(d) d %>%
+  mutate(Section = ifelse(model %in% names(MODEL_LABELS), MODEL_LABELS[model], model),
+         Section_tex = ifelse(model %in% names(MODEL_LABELS_TEX),                       # NEW
+                              unname(MODEL_LABELS_TEX[model]), tex_esc(Section)),
+         sc = ifelse(model %in% names(EST_EXP), 10^(-unname(EST_EXP[model])), 1),      # NEW
+         Term = term_label(term),
+         Estimate = fci(estimate * sc, ci_low * sc, ci_high * sc),                      # CHANGED
+         t  = ifelse(is.na(t_value), "", sprintf("%.2f", t_value)),
+         df = ifelse(is.na(df), "", sprintf("%.1f", df)),
+         p = fp(p_raw), p_FDR = fp(p_fdr)) %>%
+  select(-sc)
+
+# one LaTeX table; cols = columns after the term, heads = their headers.
+# long = TRUE: longtable, which breaks across pages and repeats the header on every page
+# (for the full table of all models); it carries its own caption and label.
+tex_tab <- function(tbl, cols, heads, long = FALSE, caption = NULL, label = NULL) {
+  nc <- length(cols) + 1
+  spec <- paste0("l", strrep("r", length(cols)))
+  head <- c("\\toprule", paste0(" & ", paste(heads, collapse = " & "), "\\\\"), "\\midrule")
+  out <- if (long) c(sprintf("\\begin{longtable}{%s}", spec),
+                     if (!is.null(caption)) sprintf("\\caption{%s}%s\\\\", tex_esc(caption),
+                                                    if (!is.null(label)) sprintf("\\label{%s}", label) else ""),
+                     head, "\\endfirsthead",
+                     sprintf("\\multicolumn{%d}{l}{\\emph{(continued)}}\\\\", nc), head, "\\endhead",
+                     "\\bottomrule", "\\endlastfoot")
+         else c(sprintf("\\begin{tabular}[t]{%s}", spec), head)
+  for (sec in unique(tbl$Section)) {
+    d <- tbl[tbl$Section == sec, ]
+    cells <- as.matrix(d[, cols]); cells[] <- minus(tex_esc(cells))
+    out <- c(out, "\\addlinespace[0.3em]",
+             sprintf("\\multicolumn{%d}{l}{\\textbf{\\boldmath %s}}\\\\", nc, d$Section_tex[1]),  # CHANGED
+             sprintf("\\hspace{1em}%s & %s\\\\", term_label(d$term, tex = TRUE),
+                     apply(cells, 1, paste, collapse = " & ")))
+  }
+  if (long) c(out, "\\end{longtable}") else c(out, "\\bottomrule", "\\end{tabular}")
+}
+show_tab <- function(tbl, cols, heads, caption, file, long = FALSE, label = NULL) {
+  tabular <- tex_tab(tbl, cols, heads, long, caption, label)
+  writeLines(c("\\begingroup", "\\linespread{1}\\selectfont", "\\renewcommand{\\arraystretch}{1}",
+               if (long) "\\small", tabular, "\\endgroup"), file.path(out_dir, file))
+  if (isTRUE(getOption("knitr.in.progress")) && knitr::is_latex_output()) {
+    if (long) return(knitr::asis_output(paste(c("\\begingroup", "\\small", tabular, "\\endgroup"),
+                                              collapse = "\n")))
+    knitr::asis_output(paste(c("\\begin{table}[h]", "\\centering", "\\small",
+                               sprintf("\\caption{%s}", tex_esc(caption)),
+                               tabular, "\\end{table}"), collapse = "\n"))
+  } else {
+    tbl %>% select(Term, all_of(cols)) %>%
+      kbl(format = "html", caption = caption, col.names = c("", heads),
+          align = c("l", rep("r", length(cols)))) %>%
+      pack_rows(index = table(factor(tbl$Section, levels = unique(tbl$Section)))) %>%
+      kable_styling(full_width = FALSE)
+  }
+}
+METHOD_NOTE <- paste0("(", if (WINDOWS == "vibrato") "vibrato windows only" else "all windows",
+                      "); t-tests with Satterthwaite degrees of freedom (lmerTest);",
+                      " p FDR: Benjamini-Hochberg across all fixed effects (without intercepts)",
+                      if (ONE_FAMILY) " of all final models, including the VAE PC and per-harmonic models."
+                      else paste0(" of all final models; the per-harmonic VAE models (H1-H", max(HARM),
+                                  ") form a separate family."))
+
+# =========================================================
+# 3. FULL TABLE: all final models, all parameters (supplement)
+# =========================================================
+full_tbl <- all_params %>%
+  mutate(model = factor(model, levels = names(final_models))) %>%
+  arrange(model, effect != "fixed") %>%                       # fixed effects first, then random
+  mutate(model = as.character(model)) %>%
+  format_rows()
+t_full <- show_tab(full_tbl, c("Estimate", "t", "df", "p", "p_FDR"),
+                   c("Estimate [95\\% CI]", "$t$", "df", "$p$", "$p_{\\mathrm{FDR}}$"),
+                   paste("Final linear mixed models, all parameters", METHOD_NOTE,
+                         "Random effects: standard deviations (SD) and correlation."),
+                   "tableS_lmm_full.tex", long = TRUE, label = "tab:lmm_full")
+t_full
+#write.csv(full_tbl %>% select(model, effect, term, estimate, ci_low, ci_high, t_value, df, p_raw, p_fdr),
+#          "Table_S_lmm_full.csv", row.names = FALSE)
+
+# =========================================================
+# 4. TABLES FOR THE PAPER: fixed effects without intercept, Estimate [95% CI] and p FDR
+# =========================================================
+paper_tbl <- all_tests %>%
+  mutate(model = factor(model, levels = names(final_models))) %>% arrange(model) %>%
+  mutate(model = as.character(model)) %>%
+  format_rows()
+paper <- function(models, caption, file)
+  show_tab(paper_tbl %>% filter(model %in% models), c("Estimate", "p_FDR"),
+           c("Estimate [95\\% CI]", "$p_{\\mathrm{FDR}}$"), caption, file)
+
+t_ext_reg <- paper(c("VFE", "RegPC1", "Det"),
+  paste("Vibrato frequency extent and regularity: fixed effects of the final models", METHOD_NOTE),
+  "table3a_vfe_regularity.tex")
+t_vae <- paper(c("VAE_RMS", "VAE_PC1", "log(VAE_PC2)", paste0("log(VAE_", names(models_harm), ")")),
+  paste("Vibrato amplitude extent: fixed effects of the final models", METHOD_NOTE,
+        paste0("Estimates for log VAE PC2 and VAE H1-H", max(HARM), " are on the log scale",
+               " (exp(b): multiplicative change per year or ratio between groups).")),
+  "table3b_vae.tex")
+t_vr <- paper("VR_Regression",
+  paste("Vibrato rate by baseline group (slow, stable, fast; from the first recording): fixed effects", METHOD_NOTE),
+  "table3c_vr.tex")
+t_ext_reg; t_vae; t_vr
+#write.csv(paper_tbl %>% select(model, term, estimate, ci_low, ci_high, t_value, df, p_raw, p_fdr),
+#          "Table_3_lmm_effects.csv", row.names = FALSE)
+```
+
+Harmonic model log percent change for interpretability of arbitrary amplitude results
+```{r pct-change-harmonics}
+# % change per year for the log-scale harmonic models: 100 * (exp(b) - 1)
+pct <- function(b) 100 * (exp(b) - 1)
+
+# 1) model terms involving years studied, with the CIs and p FDR of the tables
+pct_terms <- all_params %>%
+  filter(effect == "fixed", grepl("^log\\(VAE_H", model), grepl("yearDiff", term)) %>%
+  transmute(model, term, beta = estimate, ci_low, ci_high, p_fdr,
+            pct = pct(estimate), pct_low = pct(ci_low), pct_high = pct(ci_high))
+kable(pct_terms, digits = c(NA, NA, 4, 4, 4, 3, 1, 1, 1),
+      caption = "Years-studied terms of the harmonic models, as % change per year")
+
+# 2) slope per voice group (estimated marginal trends; post hoc, not FDR-corrected)
+pct_slopes <- bind_rows(lapply(names(models_harm), function(h) {
+  m <- models_harm[[h]]
+  if (!"yearDiff" %in% attr(terms(m), "term.labels")) return(NULL)
+  summary(emmeans::emtrends(m, ~ Voice_Group, var = "yearDiff", lmer.df = "satterthwaite"),
+          infer = TRUE) %>%
+    as.data.frame() %>%
+    transmute(harmonic = h, Voice_Group, beta = yearDiff.trend, lower = lower.CL,
+              upper = upper.CL, df, p = p.value,
+              pct = pct(yearDiff.trend), pct_low = pct(lower.CL), pct_high = pct(upper.CL))
+}))
+kable(pct_slopes, digits = c(NA, NA, 4, 4, 4, 1, 4, 1, 1, 1),
+      caption = "Slope per voice group, as % change per year (emtrends, Satterthwaite df)")
+#write.csv(pct_slopes, file.path(out_dir, "Table_S_pct_change_harmonics.csv"), row.names = FALSE)
+```
+
+# Reviewer 3 Detailed Review #13, singularity check
+```{r}
+final_models <- c(list(VR = model_long, VFE = model_extent, VAE_RMS = model_rms,
+                       VAE_PC1 = model_harm1, VAE_PC2 = model_harm2),
+                  setNames(models_harm, paste0("VAE_", names(models_harm))),
+                  list(RegPC1 = model_reg, Det = model_reg_det))
+fit_diag <- tibble(
+  model    = names(final_models),
+  random   = sapply(final_models, function(m) paste(deparse(formula(m, random.only = TRUE)), collapse = "")),
+  singular = sapply(final_models, isSingular),
+  converge = sapply(final_models, function(m) {
+    msg <- m@optinfo$conv$lme4$messages
+    if (is.null(msg)) "ok" else paste(msg, collapse = "; ")
+  }))
+fit_diag
+```
+
+Review 3 Detailed Review #4 Does the change over the years depend on frequency? 
+Voice group (current, treble vs non-treble (<440 Hz, >440 Hz)) vs. 
+voice type (Bass/Baritone, Tenor, Mezzo/Alto, Soprano) vs. 
+target frequency (D4, E4, D5, E5)
+```{r reviewer3-voice-coding}
+# Three codings of voice, each with the year x voice interaction, all fitted to the same recordings:
+#   VG  Voice_Group (2 levels, ref. Non-Treble)
+#   VT  Voice_Type  = target note as 4 levels (ref. Baritone/Bass, D4)
+#   F0  target_st   = target note in semitones above D4 (D4 0, E4 2, D5 12, E5 14), linear
+# Target note: the nearest of D4, E4, D5, E5 to the recording's mean F0, within 1 semitone;
+# recordings further off are left out of all three models.
+# VG and F0 are nested in VT -> likelihood-ratio tests (BH-corrected, exploratory);
+# VG vs. F0 is not nested -> AIC/BIC only. AIC/BIC and LRTs use ML fits, fixed effects REML fits.
+# Uses its own copy of df; nothing else in the document is changed.
+
+# These are the target notes for each voice type
+TARGETS_RC <- c(D4 = 293.66, E4 = 329.63, D5 = 587.33, E5 = 659.26)
+# Calculate nearest voice type
+st_rc   <- matrix(sapply(TARGETS_RC, function(f) 12 * log2(df$meanF0 / f)), ncol = length(TARGETS_RC))
+near_rc <- apply(abs(st_rc), 1, which.min)
+off_rc  <- abs(st_rc[cbind(seq_len(nrow(df)), near_rc)]) > 1
+d_rc <- df %>%
+  # Calculates F0 variable as difference in semitones from lowest performed note (D4)
+  mutate(target_st   = 12 * log2(TARGETS_RC[near_rc] / TARGETS_RC[["D4"]]), 
+         Voice_Type  = factor(names(TARGETS_RC)[near_rc], levels = names(TARGETS_RC),
+                              labels = c("Baritone/Bass", "Tenor", "Mezzo/Alto", "Soprano")),
+         #Voice_Group = relevel(factor(as.character(Voice_Group)), ref = "Non-Treble"),
+         off_target  = off_rc) %>%
+  filter(!off_target, !is.na(Voice_Group))
+cat("recordings off target (> 1 semitone, left out):", sum(off_rc), "of", nrow(df), "\n")
+
+# random structure = that of the final main model of each measure (as selected there);
+# the fixed part is the full year x voice interaction under all three codings
+re_of <- function(m) {
+  f <- paste(deparse(formula(m)), collapse = "")
+  paste(regmatches(f, gregexpr("\\([^()]*\\|[^()]*\\)", f))[[1]], collapse = " + ")
+}
+RC_SPECS <- bind_rows(
+  tribble(
+  ~measure,      ~response,              ~mic_era, ~model,
+  "VFE",         "vib_extent_fm_median", FALSE,    "model_extent",
+  "VAE RMS",     "vib_extent_rmsDepth",  TRUE,     "model_rms",
+  "VAE PC1",     "VAEPC1",               TRUE,     "model_harm1",
+  "log VAE PC2", "VAEPC2_log",           TRUE,     "model_harm2"),
+  tibble(measure  = paste0("log VAE H", HARM),
+         response = paste0("log(VAE_Hilbert_", HARM, ")"),
+         mic_era  = TRUE,
+         model    = paste0("model_H", HARM)),
+  tribble(
+  ~measure,      ~response,              ~mic_era, ~model,
+  "RegPC1",      "RegPC1",               FALSE,    "model_reg",
+  "Det",         "Det_median",           FALSE,    "model_reg_det")) %>%
+  mutate(re = sapply(model, function(m) re_of(get(m))))
+RC_SPECS %>% select(measure, re) %>% kable(caption = "Random structure taken from the final main models")
+RC_TERMS <- c(VG = "Voice_Group", VT = "Voice_Type", F0 = "target_st")
+
+rc_fits <- setNames(lapply(seq_len(nrow(RC_SPECS)), function(i) {
+  s <- RC_SPECS[i, ]
+  raw <- sub("^log\\((.*)\\)$", "\\1", s$response)
+  dat <- d_rc %>% filter(!is.na(.data[[raw]]))
+  if (grepl("^log\\(", s$response)) dat <- dat %>% filter(.data[[raw]] > 0)
+  dat <- droplevels(dat)                                   # mic era <2008 has no amplitude data
+  fits <- lapply(RC_TERMS, function(v) lmer(as.formula(paste0(
+    s$response, " ~ yearDiff * ", v, if (s$mic_era) " + mic_era" else "", " + ", s$re)), data = dat))
+  list(reml = fits, ml = lapply(fits, update, REML = FALSE),
+       n_rec = nrow(dat), n_sing = n_distinct(dat$vpnummer))
+}), RC_SPECS$measure)
+# singular fits under the three codings (the comparison keeps one random structure per measure)
+sapply(rc_fits, function(f) sapply(f$reml, isSingular))
+
+# ---- 1. AIC / BIC with weights --------------------------------------------------------------
+# weight = exp(-delta/2) / sum: probability that the coding is the best of the three
+# (AIC: Burnham & Anderson 2002; BIC: approximate posterior probability, Kass & Raftery 1995)
+ic_w <- function(x) { d <- x - min(x); exp(-d / 2) / sum(exp(-d / 2)) }
+best_of <- function(x) { d <- sort(x - min(x)); paste(names(d)[d < 2], collapse = " / ") }
+rc_ic <- bind_rows(lapply(names(rc_fits), function(q) {
+  a <- sapply(rc_fits[[q]]$ml, AIC); b <- sapply(rc_fits[[q]]$ml, BIC)
+  wa <- ic_w(a); wb <- ic_w(b)
+  tibble(Measure = q, Recordings = rc_fits[[q]]$n_rec, Singers = rc_fits[[q]]$n_sing,
+         `AIC weight VG` = wa[["VG"]], `AIC weight VT` = wa[["VT"]], `AIC weight F0` = wa[["F0"]],
+         `Best (AIC)` = best_of(a),
+         `BIC weight VG` = wb[["VG"]], `BIC weight VT` = wb[["VT"]], `BIC weight F0` = wb[["F0"]],
+         `Best (BIC)` = best_of(b))
+}))
+kable(rc_ic, digits = 2, caption = paste(
+  "Voice group (VG), voice type (VT) and target frequency (F0): AIC and BIC weights (ML).",
+  "Best: codings within 2 points of the lowest value are listed together."))
+
+# ---- 2. likelihood-ratio tests for the nested comparisons -----------------------------------
+rc_lrt <- bind_rows(lapply(names(rc_fits), function(q) {
+  m <- rc_fits[[q]]$ml
+  bind_rows(lapply(c("VG", "F0"), function(k) {
+    a <- anova(m[[k]], m[["VT"]])
+    tibble(Measure = q, Comparison = paste(k, "vs. VT"),
+           Chisq = a$Chisq[2], df = a$Df[2], p = a$`Pr(>Chisq)`[2])
+  }))
+})) %>% mutate(p_FDR = p.adjust(p, method = "BH"))
+#kable(rc_lrt, digits = 3, caption = paste(
+#  "Likelihood-ratio tests: do four voice types fit better than voice group or a linear",
+#  "frequency term? (ML; BH across all tests in this table; exploratory)"))
+
+# ---- 3. year effects under the three codings --------------------------------------------------
+# yearDiff = change per year of the lowest voices (Non-Treble / Baritone-Bass / D4);
+# BH within each coding across all fixed terms of all models (robustness, separate families)
+rc_fixed <- bind_rows(lapply(names(RC_TERMS), function(k) bind_rows(lapply(names(rc_fits), function(q) {
+  parameters::model_parameters(rc_fits[[q]]$reml[[k]], effects = "fixed") %>%
+    as.data.frame() %>%
+    filter(Parameter != "(Intercept)") %>%
+    transmute(coding = k, Measure = q, term = Parameter, estimate = Coefficient,
+              ci_low = CI_low, ci_high = CI_high, p = p)
+})) %>% mutate(p_FDR = p.adjust(p, method = "BH"))))
+rc_year <- rc_fixed %>%
+  filter(grepl("yearDiff", term)) %>%
+  mutate(value = sprintf("%.3g [%.3g, %.3g], p_FDR %s", estimate, ci_low, ci_high,
+                         ifelse(p_FDR < .001, "< .001", sprintf("%.3f", p_FDR))))
+kable(rc_year %>% select(coding, Measure, term, value), caption = paste(
+  "Year terms under the three codings (estimate [95 % CI]); yearDiff = change per year of the",
+  "lowest voices; BH within each coding"))
+
+#write.csv(rc_ic,    "Table_S_voice_coding_AIC_BIC.csv", row.names = FALSE)
+#write.csv(rc_lrt,   "Table_S_voice_coding_LRT.csv",     row.names = FALSE)
+#write.csv(rc_fixed, "Table_S_voice_coding_fixed.csv",   row.names = FALSE)
+```
+
+Review 3 Detailed Review #15
+Residuals were standardized per model, and singers with >= 3 recordings were ranked by their root-mean-square residual averaged over the models with significant longitudinal effects. 
+```{r representative-singers-freq-amp}
+# Goal: for each voice group, find the singer whose recordings are illustrate the
+# average development the models predict. 
+# Frequency and amplitude count equally.
+
+# ---- Step 0: which models, and which ones count for which voice group ----------------
+# The five models with significant longitudinal effects.
+EX3_MODELS <- list(VFE = model_extent, Det = model_reg_det, PC2 = model_harm2,
+                   H2 = models_harm$H2, H5 = models_harm$H5)
+# Which models form the "frequency" half and the "amplitude" half in each voice group.
+# H2 only counts for non-treble voices, because it only increased there.
+EX3_PARTS  <- list(Treble       = list(Frequency = c("VFE", "Det"), Amplitude = c("PC2", "H5")),
+                   `Non-Treble` = list(Frequency = c("VFE", "Det"), Amplitude = c("PC2", "H2", "H5")))
+# A singer needs at least this many recordings in every model to be considered.
+MIN_REC <- 3
+
+# ---- Step 1: how far is each recording from the average prediction? ----------------
+# For each model:
+#   - model.frame(m): the data the model was fitted on
+#   - predict(m, re.form = NA): the average prediction for that recording (years studied,
+#     voice group, mic era), WITHOUT the singer's personal deviation
+#   - r: observed value minus the average prediction = how far off this recording is
+#   - z: r divided by the spread of all r in this model, so VFE (cents) and log VAE
+#     (log units) are on the same scale and can be averaged
+# Then, per singer and model:
+#   - rms: square the z values, average them, take the square root = the singer's typical
+#     distance from the average prediction in that model (0 = exactly on the prediction)
+#   - n: how many recordings the singer has in that model
+ex3_rms <- bind_rows(lapply(names(EX3_MODELS), function(q) {
+  m  <- EX3_MODELS[[q]]
+  fr <- model.frame(m)
+  r  <- model.response(fr) - predict(m, re.form = NA)
+  tibble(model = q, vpnummer = as.character(fr$vpnummer), z = r / sd(r))
+})) %>%
+  group_by(model, vpnummer) %>%
+  summarize(n = n(), rms = sqrt(mean(z^2)), .groups = "drop")
+
+# ---- Step 2: each singer's voice group ------------------------------------------------
+# The group at the singer's first recording. Singers whose group changes between
+# recordings are left out, because they can't be compared within one group.
+ex_vg <- df %>%
+  mutate(vpnummer = as.character(vpnummer)) %>%
+  group_by(vpnummer) %>%
+  summarize(Voice_Group = as.character(first(Voice_Group[order(yearDiff)])),
+            one_group = n_distinct(Voice_Group) == 1, .groups = "drop") %>%
+  filter(one_group)
+
+# ---- Step 3: one score per singer, separately for each voice group ---------------------
+# For each voice group g:
+#   - keep only the singers of that group and only the models that count for it
+#   - keep only singers who appear in all those models with >= MIN_REC recordings each
+#   - Frequency = mean distance in VFE and Det
+#   - Amplitude = mean distance in the amplitude models of that group
+#   - detail    = the distance in every single model, for checking
+#   - score     = mean of Frequency and Amplitude, so both halves count equally
+# Then rank the singers within each group: rank 1 = smallest score = closest to the
+# average development.
+ex3_score <- bind_rows(lapply(names(EX3_PARTS), function(g) {
+  parts <- EX3_PARTS[[g]]
+  ex3_rms %>%
+    filter(vpnummer %in% ex_vg$vpnummer[ex_vg$Voice_Group == g], model %in% unlist(parts)) %>%
+    group_by(vpnummer) %>%
+    filter(n_distinct(model) == length(unlist(parts)), all(n >= MIN_REC)) %>%
+    summarize(Frequency = mean(rms[model %in% parts$Frequency]),
+              Amplitude = mean(rms[model %in% parts$Amplitude]),
+              detail    = paste(sprintf("%s %.2f", model, rms), collapse = ", "),
+              recordings = min(n), .groups = "drop") %>%
+    mutate(Voice_Group = g, score = (Frequency + Amplitude) / 2)
+})) %>%
+  group_by(Voice_Group) %>%
+  arrange(score, .by_group = TRUE) %>%
+  mutate(rank = row_number()) %>%
+  ungroup()
+
+# ---- Step 4: show the five closest singers per group, and keep the best one -----------
+kable(ex3_score %>% filter(rank <= 5) %>%
+        select(Voice_Group, rank, vpnummer, score, Frequency, Amplitude, recordings, detail),
+      digits = 2, caption = paste(
+        "Singers closest to the population trajectories (standardized RMS residuals): frequency",
+        "(VFE, Det) and amplitude (treble: PC2, H5; non-treble: PC2, H2, H5) weighted equally;",
+        ">= 3 recordings in each model"))
+# The two representative singers (rank 1 in each group) for the figure.
+representative_singers_fa <- ex3_score %>% filter(rank == 1) %>% select(Voice_Group, vpnummer, score)
+representative_singers_fa
+```
+These singers will be used for the representative figure.
+
+Candidates for the non-vibrato figure
+```{r nonvibrato-candidates}
+# Candidates for the non-vibrato figure, from the 03 window summary of the analyzed sample
+# (<= 4 years, > 1 recording; all recordings, before the vibrato selection).
+# (a) below the boundary: every recording's median extent (all windows) below the vibrato
+#     threshold, i.e. no or almost no 1 s window classified as vibrato
+# (b) mixed: some recordings or windows above the boundary, most below (low vibrato share)
+# Only the per-recording detail of the top candidates of (a) and (b) is printed.
+THRESH_CENTS <- 13
+MIN_REC_NV   <- 3                      # recordings per singer, so the figure shows development
+nv <- win_summ %>%
+  select(rec_id, vpnummer, yearDiff, mic_era, Voice_Group, n_windows, n_valid, n_vibrato, vibrato_fraction) %>%
+  inner_join(raw_all %>% select(rec_id, VFE_all = vib_extent_fm_median), by = "rec_id") %>%
+  filter(yearDiff <= 4) %>%
+  group_by(vpnummer) %>% filter(n() > 1) %>% ungroup()
+
+nv_singer <- nv %>%
+  group_by(vpnummer) %>%
+  summarize(recordings  = n(),
+            pct_vibrato = 100 * sum(n_vibrato) / sum(n_windows),   # share of all 1 s windows
+            VFE_max_rec = max(VFE_all, na.rm = TRUE),
+            .groups = "drop") %>%
+  filter(recordings >= MIN_REC_NV)
+
+# (a) all recordings below the boundary: fewest vibrato windows first
+below <- nv_singer %>% filter(VFE_max_rec < THRESH_CENTS) %>% arrange(pct_vibrato, desc(recordings))
+# (b) mixed: some vibrato, but little (here 5-35 % of windows); closest to 20 % first
+mixed <- nv_singer %>% filter(pct_vibrato >= 5, pct_vibrato <= 35) %>%
+  arrange(abs(pct_vibrato - 20), desc(recordings))
+
+# per-recording detail for the top candidates of both lists
+top_nv <- c(head(below$vpnummer, 2), head(mixed$vpnummer, 2))
+nv %>% filter(vpnummer %in% top_nv) %>% arrange(vpnummer, yearDiff) %>%
+  transmute(vpnummer, yearDiff, mic_era, VFE_all, windows = n_windows,
+            vibrato_windows = n_vibrato, pct_vibrato = 100 * vibrato_fraction) %>%
+  kable(digits = 1, caption = "Recordings of the top candidates (VFE over all windows)")
+```
+373 will be used as the pre/post non-vibrato example
+
+Correlations of the extent measures (Table: vibrato_correlations)
+```{r extent-correlation-table}
+# Pearson correlations across recordings (the analyzed data set, recordings with amplitude
+# data, i.e. 2008 onward). PCs as stored by 03 (PC2 untransformed; set PC2_COL to
+# "VAEPC2_log" for the modelled version). Components with eigenvalue <= 1 are shown but
+# were not modelled.
+PC2_COL <- "VAEPC2"
+CORR_VARS <- c(VFE = "vib_extent_fm_median", VAE_RMS = "vib_extent_rmsDepth",
+               PC1 = "VAEPC1", PC2 = PC2_COL, PC3 = "VAEPC3")
+CORR_TEX  <- c(VFE = "$VFE$", VAE_RMS = "$VAE_{RMS}$",
+               PC1 = "$VAE^{\\text{PC1}}_{\\text{Hilbert}}$", PC2 = "$VAE^{\\text{PC2}}_{\\text{Hilbert}}$",
+               PC3 = "$VAE^{\\text{PC3}}_{\\text{Hilbert}}$")
+ROWS <- c("VFE", "VAE_RMS")                                   # rows shown in the table
+
+d_corr <- df %>% select(all_of(unname(CORR_VARS))) %>% na.omit()
+r_mat  <- cor(d_corr, method = "pearson")
+dimnames(r_mat) <- list(names(CORR_VARS), names(CORR_VARS))
+cat("recordings:", nrow(d_corr), "\n")
+kable(r_mat[ROWS, , drop = FALSE], digits = 2, caption = "Pearson correlations of the extent measures")
+
+# LaTeX table in the manuscript format (upper triangle; proper minus signs)
+cell <- function(i, j) if (match(j, names(CORR_VARS)) < match(i, names(CORR_VARS))) "" else
+  sub("^-", "$-$", sprintf("%.2f", r_mat[i, j]))
+excluded <- names(CORR_VARS)[grepl("^PC", names(CORR_VARS))][
+  read.csv(file.path(RUN_DIR, "pca_loadings_am.csv"), row.names = 1)$eigenvalue[
+    as.integer(sub("PC", "", names(CORR_VARS)[grepl("^PC", names(CORR_VARS))]))] <= 1]
+tex_corr <- c(
+  "\\begin{table}[htbp]", "\\centering",
+  sprintf("\\caption{Correlations of vibrato extent measures and PCA-derived components (Pearson, %d recordings).%s}",
+          nrow(d_corr),
+          if (length(excluded)) paste0(" ", paste(CORR_TEX[excluded], collapse = ", "),
+                                       if (length(excluded) > 1) " were" else " was", " excluded from modeling.") else ""),
+  sprintf("\\begin{tabular}{l%s}", strrep("c", length(CORR_VARS))), "\\hline",
+  paste0(" & ", paste(CORR_TEX, collapse = " & "), " \\\\"), "\\hline",
+  sapply(ROWS, function(i) paste0(CORR_TEX[i], " & ",
+                                  paste(sapply(names(CORR_VARS), function(j) cell(i, j)), collapse = " & "), " \\\\")),
+  "\\hline", "\\end{tabular}", "\\label{tab:vibrato_correlations}", "\\end{table}")
+writeLines(tex_corr, file.path(out_dir, "table_vibrato_correlations.tex"))
+cat(tex_corr, sep = "\n")
+```

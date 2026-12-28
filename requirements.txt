@@ -1,0 +1,14 @@
+# Python 3.10+
+numpy
+pandas
+pyarrow
+scipy
+statsmodels
+scikit-learn
+matplotlib
+praat-parselmouth
+pyloudnorm
+antropy 		# see README for Windows instructions
+pyunicorn     
+soundfile
+notebook        # for 01_Vibrato_Rate_and_Extent_Methods.ipynb
