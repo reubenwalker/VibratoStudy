@@ -6,7 +6,7 @@ Final settings: vibrato rate from the first significant autocorrelation peak (3-
 vibrato windows from the decision tree trained on the expert extent ratings.
 
 The files are provided to begin the pipeline at step 3 or step 4 if desired. 
-Step 3 requires the large contour .parquet file, pending editor approval.
+Step 3 requires the large contour .parquet file, https://doi.org/10.5281/zenodo.25730308.
 Step 2 requires the raw audio, which is not provided.
 
 ## Full Pipeline
