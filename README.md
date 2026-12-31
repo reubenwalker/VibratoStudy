@@ -2,6 +2,8 @@
 
 All scripts are in this folder. Run the commands below in a terminal from this folder.
 
+RandiWoodingDatabase.csv perceptual ratings provided by John Nix and Randi Wooding.
+
 Final settings: vibrato rate from the first significant autocorrelation peak (3-10 Hz);
 vibrato windows from the decision tree trained on the expert extent ratings.
 
